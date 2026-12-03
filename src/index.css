@@ -1,5 +1,12 @@
 @import "tailwindcss";
 
+html,
+body {
+  background-color: #020617;
+  color: #f1f5f9;
+  min-height: 100%;
+}
+
 .glass {
   background: rgba(255, 255, 255, 0.03);
   backdrop-filter: blur(10px);
@@ -17,4 +24,21 @@
 .active-nav {
   background: rgba(255, 255, 255, 0.1);
   border-left: 4px solid #818cf8;
+}
+
+@media print {
+  @page {
+    margin: 0;
+  }
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body.has-pdf-preview-print > #root {
+    display: none !important;
+  }
 }

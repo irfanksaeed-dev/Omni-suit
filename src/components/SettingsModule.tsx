@@ -4,6 +4,7 @@ import { translations } from '../translations';
 import { updateTenantSettings } from '../db';
 import { Settings, Save, CheckCircle2, Sliders, FileText, Globe, Landmark, Upload, X } from 'lucide-react';
 import { motion } from 'motion/react';
+import { normalizeLogoImageFile } from '../utils/pdfExport';
 
 interface SettingsModuleProps {
   user: UserTenant;
@@ -11,7 +12,7 @@ interface SettingsModuleProps {
 }
 
 export default function SettingsModule({ user, onUpdateUser }: SettingsModuleProps) {
-  const t = translations[user.language];
+  const t = translations[user.language] || translations.en;
 
   const [companyName, setCompanyName] = useState(user.companyName);
   const [currency, setCurrency] = useState<Currency>(user.currency);
@@ -143,14 +144,19 @@ export default function SettingsModule({ user, onUpdateUser }: SettingsModulePro
                     accept="image/*"
                     id="logo-upload-input"
                     className="hidden"
-                    onChange={(e) => {
+                    onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (file) {
-                        const reader = new FileReader();
-                        reader.onloadend = () => {
-                          setLogoUrl(reader.result as string);
-                        };
-                        reader.readAsDataURL(file);
+                        try {
+                          const normalized = await normalizeLogoImageFile(file);
+                          if (normalized) setLogoUrl(normalized);
+                        } catch {
+                          const reader = new FileReader();
+                          reader.onloadend = () => {
+                            setLogoUrl(reader.result as string);
+                          };
+                          reader.readAsDataURL(file);
+                        }
                       }
                     }}
                   />

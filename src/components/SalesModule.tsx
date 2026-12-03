@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
-import { jsPDF } from 'jspdf';
+import { buildInvoicePdfDoc, saveOrPreviewPdf, warmLogoCache } from '../utils/pdfExport';
 import { cleanPhoneForWhatsApp, getDefaultPhoneCode } from '../utils/phone';
 import { getBaseAppUrl, copyTextToClipboard, openExternalLink } from '../utils/links';
 
@@ -25,8 +25,14 @@ interface SalesModuleProps {
 }
 
 export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) {
-  const t = translations[user.language];
+  const t = translations[user.language] || translations.en;
   const symbol = currencySymbols[user.currency] || '$';
+
+  useEffect(() => {
+    if (user.logoUrl) {
+      void warmLogoCache(user.logoUrl);
+    }
+  }, [user.logoUrl]);
 
   const [sales, setSales] = useState<Sale[]>(() => getSales(user.id));
   const [customers, setCustomers] = useState<Customer[]>(() => getCustomers(user.id));
@@ -68,8 +74,8 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
   // Discount & Tax calculations
   const [discountType, setDiscountType] = useState<'fixed' | 'percentage'>('fixed');
   const [discountValue, setDiscountValue] = useState('0');
-  const [isVatEnabled, setIsVatEnabled] = useState(true);
-  const [vatRate, setVatRate] = useState(user.taxRate ? user.taxRate.toString() : '5');
+  const [isVatEnabled, setIsVatEnabled] = useState((user.taxRate ?? 5) > 0);
+  const [vatRate, setVatRate] = useState(user.taxRate !== undefined ? user.taxRate.toString() : '5');
   const [directAmount, setDirectAmount] = useState('');
 
   // Edit Sale Form State
@@ -93,8 +99,9 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
   const [sharingEmail, setSharingEmail] = useState('');
 
   const lastOpenedSaleIdRef = useRef<string | null>(null);
+  const qrCacheRef = useRef<Record<string, string>>({});
 
-  // Sync sharing info when detail sale changes
+  // Sync sharing info and preload QR when detail/receipt sale changes
   useEffect(() => {
     const targetSale = receiptSuccessSale || detailSale;
     if (targetSale) {
@@ -110,6 +117,23 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
         } else {
           setSharingPhone('');
           setSharingEmail('');
+        }
+
+        // Preload QR silently in background so PDF download can stay 100% synchronous
+        const cacheKey = targetSale.invoiceId || targetSale.id;
+        if (!qrCacheRef.current[cacheKey]) {
+          const invList = getInvoices(user.id);
+          const linked = targetSale.invoiceId ? invList.find(i => i.id === targetSale.invoiceId) : undefined;
+          const qrTarget = linked || {
+            id: targetSale.id,
+            invoiceNumber: targetSale.receiptNumber || `REC-${targetSale.id.substring(0, 6).toUpperCase()}`,
+            date: targetSale.date,
+            total: targetSale.amount || 0,
+            taxAmount: targetSale.taxAmount || 0,
+          };
+          getQRCodeBase64(qrTarget, user.companyName || 'Business Name', user.taxNumber || '', symbol).then((qr) => {
+            if (qr) qrCacheRef.current[cacheKey] = qr;
+          });
         }
       }
     } else {
@@ -298,23 +322,25 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
     }));
   };
 
-  // Helper for QR code generation
+  // Helper for QR code generation (non-blocking cache preload)
   const getQRCodeBase64 = (inv: any, companyName: string, taxNumber: string, currSymbol: string): Promise<string | null> => {
     return new Promise((resolve) => {
       const qrDataPayload = [
         `Seller: ${companyName}`,
         `VAT Ref: ${taxNumber || 'N/A'}`,
-        `No: ${inv.invoiceNumber}`,
-        `Date: ${inv.date}`,
-        `Total: ${currSymbol}${inv.total.toFixed(2)}`,
-        `VAT Amount: ${currSymbol}${inv.taxAmount.toFixed(2)}`,
-        `Verification Ref: TX-${inv.id.substring(0, 8).toUpperCase()}`
+        `No: ${inv.invoiceNumber || 'REC'}`,
+        `Date: ${inv.date || ''}`,
+        `Total: ${currSymbol}${Number(inv.total || 0).toFixed(2)}`,
+        `VAT Amount: ${currSymbol}${Number(inv.taxAmount || 0).toFixed(2)}`,
+        `Verification Ref: TX-${String(inv.id || '').substring(0, 8).toUpperCase()}`
       ].join('\n');
-      
+
       const url = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&margin=10&data=${encodeURIComponent(qrDataPayload)}`;
       const img = new Image();
       img.crossOrigin = 'anonymous';
+      const timer = setTimeout(() => resolve(null), 3000);
       img.onload = () => {
+        clearTimeout(timer);
         const canvas = document.createElement('canvas');
         canvas.width = img.width;
         canvas.height = img.height;
@@ -330,264 +356,89 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
         }
         resolve(null);
       };
-      img.onerror = () => resolve(null);
+      img.onerror = () => {
+        clearTimeout(timer);
+        resolve(null);
+      };
       img.src = url;
     });
   };
 
-  // PDF Generation function for Receipts / Invoices
-  const downloadInvoicePDF = (inv: Invoice, qrCodeBase64: string | null) => {
+  // Synchronous PDF Generation & Download for POS Receipts / Invoices
+  const handleDownloadSalePDF = (sale: Sale) => {
     try {
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'a4',
+      const invoices = getInvoices(user.id);
+      let inv: Invoice | undefined = sale.invoiceId
+        ? invoices.find(i => i.id === sale.invoiceId)
+        : undefined;
+
+      if (!inv && sale.receiptNumber) {
+        inv = invoices.find(i => i.invoiceNumber === sale.receiptNumber);
+      }
+
+      if (!inv) {
+        const isCredit = sale.paymentMethod === 'credit' || sale.isCredit;
+        const total = Number(sale.amount || 0);
+        const subtotal = sale.subtotal !== undefined ? Number(sale.subtotal) : total;
+        const taxAmount = Number(sale.taxAmount || 0);
+        const taxRate = Number(sale.taxRate || 0);
+        const discount = Number(sale.discount || 0);
+        inv = {
+          id: sale.invoiceId || sale.id,
+          tenantId: user.id,
+          invoiceNumber: sale.receiptNumber || `REC-${sale.id.substring(0, 6).toUpperCase()}`,
+          customerId: sale.customerId || 'walk-in',
+          customerName: sale.customerName || 'Walk-In Customer',
+          date: sale.date,
+          dueDate: '',
+          items: (sale.items && sale.items.length > 0)
+            ? sale.items
+            : [{
+                productId: 'sale-item',
+                productName: sale.description || sale.category || 'POS Sale',
+                quantity: 1,
+                price: subtotal,
+                total: total,
+              }],
+          subtotal,
+          taxRate,
+          taxAmount,
+          discount,
+          total,
+          amountPaid: isCredit ? 0 : total,
+          balanceDue: isCredit ? total : 0,
+          notes: sale.description || 'Official POS Transaction Receipt.',
+          status: isCredit ? 'unpaid' : 'paid',
+          paymentMethod: sale.paymentMethod,
+          createdAt: sale.createdAt,
+        };
+      }
+
+      const custMeta = customers.find(c => c.id === inv!.customerId);
+      const cacheKey = sale.invoiceId || sale.id;
+      const qrCode = qrCacheRef.current[cacheKey] || null;
+
+      const doc = buildInvoicePdfDoc({
+        invoice: inv,
+        tenant: user,
+        customer: custMeta,
+        qrCodeBase64: qrCode,
+        showLogo: true,
+        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE / RECEIPT' : 'INVOICE / RECEIPT',
+        footerLeft: 'Page 1 | Verified Point of Sale Receipt',
+        footerRight: 'Thank you for shopping with us!',
       });
 
-      const primaryColor = [79, 70, 229]; // Indigo
-      const darkNeutral = [30, 41, 59];  // Slate 800
-      const lightNeutral = [241, 245, 249]; // Slate 100
-      const grayText = [100, 116, 139];   // Slate 500
-
-      const drawDivider = (y: number) => {
-        doc.setDrawColor(226, 232, 240);
-        doc.setLineWidth(0.3);
-        doc.line(15, y, 195, y);
-      };
-
-      // Top band branding strip
-      doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.rect(0, 0, 210, 10, 'F');
-
-      // Company header
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(20);
-      doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.text((user.companyName || 'Business Name').toUpperCase(), 15, 22);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      const addressLine = `${user.address || 'Company Administrative Address'}`;
-      const contactLine = `Phone: ${user.phone || 'Phone Contact'} | Email: ${user.email || ''}`;
-      doc.text(addressLine, 15, 28);
-      doc.text(contactLine, 15, 33);
-      if (user.taxNumber) {
-        doc.setFont('Helvetica', 'bold');
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text(`TRN / Tax Ref: ${user.taxNumber}`, 15, 38);
-      }
-
-      // QR Code
-      if (qrCodeBase64) {
-        try {
-          doc.addImage(qrCodeBase64, 'PNG', 115, 12, 28, 28, undefined, 'FAST');
-        } catch (e) {
-          console.error("Failed to add QR to PDF:", e);
-        }
-      }
-
-      // Title & Reference
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(16);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('TAX INVOICE / RECEIPT', 195, 20, { align: 'right' });
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(8.5);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text(`Receipt/Inv No: ${inv.invoiceNumber}`, 195, 26, { align: 'right' });
-      doc.text(`Date: ${inv.date}`, 195, 31, { align: 'right' });
-      if (inv.dueDate) {
-        doc.text(`Due Date: ${inv.dueDate}`, 195, 36, { align: 'right' });
-      }
-
-      drawDivider(48);
-
-      // Customer section
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('CUSTOMER / BILLED TO', 15, 56);
-
-      const custMeta = customers.find(c => c.id === inv.customerId);
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(12);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text(inv.customerName, 15, 62);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      if (custMeta) {
-        let yOffset = 67;
-        if (custMeta.phone) { doc.text(`Phone: ${custMeta.phone}`, 15, yOffset); yOffset += 5; }
-        if (custMeta.email) { doc.text(`Email: ${custMeta.email}`, 15, yOffset); yOffset += 5; }
-        if (custMeta.address) { doc.text(`Address: ${custMeta.address}`, 15, yOffset); yOffset += 5; }
-      } else if (inv.customerId === 'walk-in') {
-        doc.text('Counter Walk-In Customer', 15, 67);
-      } else {
-        doc.text('Client Profile', 15, 67);
-      }
-
-      // Status indicator
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('PAYMENT STATUS', 150, 56);
-      
-      doc.setFontSize(11);
-      const amtPaid = inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0);
-      const balDue = inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total);
-
-      if (inv.status === 'paid') {
-        doc.setTextColor(16, 185, 129); // Green
-        doc.text('PAID IN FULL', 150, 62);
-        if (inv.paymentMethod) {
-          doc.setFont('Helvetica', 'normal');
-          doc.setFontSize(8);
-          doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-          doc.text(`Via: ${inv.paymentMethod.toUpperCase()}`, 150, 67);
-        }
-      } else if (inv.paymentMethod === 'credit') {
-        doc.setTextColor(220, 38, 38); // Red
-        doc.text('CREDIT / UDHAAR', 150, 62);
-        doc.setFont('Helvetica', 'normal');
-        doc.setFontSize(8);
-        doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-        doc.text(`Balance Due: ${symbol}${balDue.toFixed(2)}`, 150, 67);
-      } else {
-        doc.setTextColor(239, 68, 68);
-        doc.text('UNPAID', 150, 62);
-      }
-
-      // Table Header
-      let currentY = 88;
-      doc.setFillColor(lightNeutral[0], lightNeutral[1], lightNeutral[2]);
-      doc.rect(15, currentY, 180, 8, 'F');
-      
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(9);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('Item / Particulars', 18, currentY + 5.5);
-      doc.text('Qty', 115, currentY + 5.5, { align: 'right' });
-      doc.text('Unit Price', 150, currentY + 5.5, { align: 'right' });
-      doc.text('Total Amount', 192, currentY + 5.5, { align: 'right' });
-
-      currentY += 8;
-
-      // Table Items
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      
-      const itemsList = inv.items || [];
-      itemsList.forEach((item: any, index: number) => {
-        if (index % 2 === 1) {
-          doc.setFillColor(248, 250, 252);
-          doc.rect(15, currentY, 180, 8, 'F');
-        }
-        
-        doc.setFont('Helvetica', 'bold');
-        doc.text(item.productName, 18, currentY + 5.5);
-        doc.setFont('Helvetica', 'normal');
-        doc.text(item.quantity.toString(), 115, currentY + 5.5, { align: 'right' });
-        doc.text(`${symbol} ${item.price.toFixed(2)}`, 150, currentY + 5.5, { align: 'right' });
-        doc.setFont('Helvetica', 'bold');
-        doc.text(`${symbol} ${item.total.toFixed(2)}`, 192, currentY + 5.5, { align: 'right' });
-
-        currentY += 8;
-      });
-
-      drawDivider(currentY + 2);
-      currentY += 8;
-
-      // Totals
-      const summaryLabelX = 140;
-      const summaryValueX = 192;
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-
-      doc.text('Subtotal:', summaryLabelX, currentY);
-      doc.text(`${symbol} ${inv.subtotal.toFixed(2)}`, summaryValueX, currentY, { align: 'right' });
-      currentY += 5;
-
-      if (inv.discount > 0) {
-        doc.setTextColor(220, 38, 38);
-        doc.text('Discount:', summaryLabelX, currentY);
-        doc.text(`- ${symbol} ${inv.discount.toFixed(2)}`, summaryValueX, currentY, { align: 'right' });
-        currentY += 5;
-        doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      }
-
-      doc.text(`Tax (${inv.taxRate}%):`, summaryLabelX, currentY);
-      doc.text(`+ ${symbol} ${inv.taxAmount.toFixed(2)}`, summaryValueX, currentY, { align: 'right' });
-      currentY += 5;
-
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('Grand Total:', summaryLabelX, currentY + 2);
-      doc.text(`${symbol} ${inv.total.toFixed(2)}`, summaryValueX, currentY + 2, { align: 'right' });
-
-      currentY += 6;
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9.5);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('Amount Paid:', summaryLabelX, currentY + 2);
-      doc.text(`${symbol} ${amtPaid.toFixed(2)}`, summaryValueX, currentY + 2, { align: 'right' });
-
-      currentY += 5;
-      doc.setFont('Helvetica', 'bold');
-      if (inv.status === 'paid') {
-        doc.setTextColor(16, 185, 129);
-      } else {
-        doc.setTextColor(220, 38, 38);
-      }
-      doc.text('Balance Due:', summaryLabelX, currentY + 2);
-      doc.text(`${symbol} ${balDue.toFixed(2)}`, summaryValueX, currentY + 2, { align: 'right' });
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-
-      // Notes
-      let notesY = currentY - (inv.discount > 0 ? 20 : 15);
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('Notes / Terms:', 15, notesY);
-      doc.setFont('Helvetica', 'normal');
-      
-      const remarks = inv.notes || 'Thank you for your business! Official POS Transaction Receipt.';
-      const lines = doc.splitTextToSize(remarks, 110);
-      doc.text(lines, 15, notesY + 5);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(7);
-      doc.setTextColor(148, 163, 184);
-      doc.text(`Page 1 of 1 | Verified Point of Sale Receipt`, 15, 285);
-      doc.text(`Thank you for shopping with us!`, 195, 285, { align: 'right' });
-
-      doc.save(`Receipt_${inv.invoiceNumber}.pdf`);
+      saveOrPreviewPdf(doc, `Receipt_${inv.invoiceNumber || inv.id}.pdf`, false);
     } catch (err) {
       console.error('Failed to export PDF receipt:', err);
     }
   };
 
-  const handleDownloadInvoice = async (invId: string) => {
-    const invoices = getInvoices(user.id);
-    const inv = invoices.find(i => i.id === invId);
-    if (!inv) {
-      alert("Invoice/Receipt not found in records / ریکارڈ نہیں ملا۔");
-      return;
-    }
-    const qrCode = await getQRCodeBase64(inv, user.companyName || 'Business Name', user.taxNumber || '', symbol);
-    downloadInvoicePDF(inv, qrCode);
-  };
-
   // WhatsApp & Email sharing
   const handleShareOnWhatsApp = (targetSale: Sale, phoneOverride?: string) => {
     const isCredit = targetSale.paymentMethod === 'credit' || targetSale.isCredit;
-    const statusStr = isCredit ? 'CREDIT / UDHAAR (UNPAID)' : 'PAID IN FULL';
+    const statusStr = isCredit ? 'CREDIT (UNPAID)' : 'PAID IN FULL';
     const company = user.companyName || 'Our Business';
     const defaultCode = getDefaultPhoneCode(user.currency);
     const phoneToUse = phoneOverride || sharingPhone;
@@ -619,7 +470,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
 
   const handleShareOnEmail = (targetSale: Sale, emailOverride?: string) => {
     const isCredit = targetSale.paymentMethod === 'credit' || targetSale.isCredit;
-    const statusStr = isCredit ? 'CREDIT / UDHAAR (UNPAID)' : 'PAID IN FULL';
+    const statusStr = isCredit ? 'CREDIT (UNPAID)' : 'PAID IN FULL';
     const company = user.companyName || 'Our Business';
     const targetEmail = emailOverride || sharingEmail;
     const receiptNum = targetSale.receiptNumber || targetSale.invoiceId || `#${targetSale.id.substring(0, 8).toUpperCase()}`;
@@ -694,10 +545,10 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
       total: totalAmount,
       amountPaid: isCredit ? 0 : totalAmount,
       balanceDue: isCredit ? totalAmount : 0,
-      notes: description.trim() || (isCredit ? 'Credit / Udhaar sale transaction.' : 'Point of Sale instant transaction.'),
+      notes: description.trim() || (isCredit ? 'Credit sale transaction.' : 'Point of Sale instant transaction.'),
       status: isCredit ? 'unpaid' : 'paid',
       paymentMethod
-    });
+    }, undefined, true);
 
     // 4. Determine clean description
     let saleDesc = description.trim();
@@ -705,7 +556,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
       if (saleType === 'itemized') {
         saleDesc = basket.map(i => `${i.quantity}x ${i.productName}`).join(', ');
       } else {
-        saleDesc = isCredit ? 'Credit / Udhaar sale' : 'Point of Sale cash checkout';
+        saleDesc = isCredit ? 'Credit sale' : 'Point of Sale cash checkout';
       }
     }
 
@@ -761,7 +612,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
       if (paymentMethod === 'credit') {
         alert(user.language === 'ur' 
           ? 'ادھار / کریڈٹ سیل کے لیے رجسٹرڈ کسٹمر کا انتخاب لازمی ہے۔' 
-          : 'Credit / Udhaar sale requires selecting or creating a registered customer profile.');
+          : 'Credit sale requires selecting or creating a registered customer profile.');
         return;
       }
       finalCustomerName = 'Walk-In Customer';
@@ -988,8 +839,8 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
             setBasket([]);
             setSearchProductQuery('');
             setDiscountValue('0');
-            setIsVatEnabled(true);
-            setVatRate(user.taxRate ? user.taxRate.toString() : '5');
+            setIsVatEnabled((user.taxRate ?? 5) > 0);
+            setVatRate(user.taxRate !== undefined ? user.taxRate.toString() : '5');
             setPaymentMethod('cash');
             setCustomerMode('walkin');
             setCustomerName('Walk-In Customer');
@@ -1029,7 +880,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
             onChange={(e) => setCustomerFilter(e.target.value)}
             className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
           >
-            <option value="all">All Customers / تمام گاہک</option>
+            <option value="all">{t.all} {t.customers}</option>
             {Array.from(new Set(sales.map(s => s.customerName.trim()))).map((cName: string) => (
               <option key={cName} value={cName.toLowerCase()}>
                 👤 {cName}
@@ -1046,7 +897,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
             onChange={(e) => setCategoryFilter(e.target.value)}
             className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
           >
-            <option value="all">All Categories / تمام کیٹیگریز</option>
+            <option value="all">{t.all} {t.category}</option>
             {categories.map(cat => (
               <option key={cat} value={cat}>{cat}</option>
             ))}
@@ -1106,7 +957,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                           <span>{sale.customerName}</span>
                           {isCredit && (
                             <span className="text-[9px] bg-rose-950/80 text-rose-400 border border-rose-800/50 px-1.5 py-0.5 rounded font-extrabold">
-                              Udhaar / Credit
+                              {t.credit}
                             </span>
                           )}
                         </div>
@@ -1119,7 +970,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                               ? 'bg-emerald-950/40 text-emerald-400 border-emerald-800/40'
                               : 'bg-indigo-950/40 text-indigo-400 border-indigo-800/40'
                         }`}>
-                          {sale.paymentMethod === 'credit' ? '📋 Credit / Udhaar' : sale.paymentMethod}
+                          {t[sale.paymentMethod as keyof typeof t] || sale.paymentMethod}
                         </span>
                       </td>
                       <td className="px-5 py-4 max-w-xs truncate text-slate-400 text-[11px]" title={sale.description}>
@@ -1133,13 +984,8 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                       <td className="px-5 py-4 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
                           <button
-                            onClick={() => {
-                              if (sale.invoiceId) {
-                                handleDownloadInvoice(sale.invoiceId);
-                              } else {
-                                setDetailSale(sale);
-                              }
-                            }}
+                            type="button"
+                            onClick={() => handleDownloadSalePDF(sale)}
                             className="text-[10px] bg-emerald-950/40 hover:bg-emerald-900 border border-emerald-800/30 text-emerald-400 font-bold px-2 py-1 rounded-lg transition cursor-pointer"
                             title="Receipt PDF"
                           >
@@ -1206,7 +1052,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                       <span className={`px-2 py-0.5 rounded text-[9px] font-extrabold uppercase inline-block mt-0.5 ${
                         isCredit ? 'bg-rose-950/80 text-rose-400 border border-rose-800/40' : 'bg-indigo-950/80 text-indigo-400 border border-indigo-800/40'
                       }`}>
-                        {sale.paymentMethod === 'credit' ? 'Udhaar' : sale.paymentMethod}
+                        {t[sale.paymentMethod as keyof typeof t] || sale.paymentMethod}
                       </span>
                     </div>
                   </div>
@@ -1215,13 +1061,8 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                     <span className="font-mono">{sale.date}</span>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <button
-                        onClick={() => {
-                          if (sale.invoiceId) {
-                            handleDownloadInvoice(sale.invoiceId);
-                          } else {
-                            setDetailSale(sale);
-                          }
-                        }}
+                        type="button"
+                        onClick={() => handleDownloadSalePDF(sale)}
                         className="text-[10px] bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-800/40 text-emerald-400 font-bold px-2.5 py-1 rounded-lg transition cursor-pointer flex items-center gap-1"
                         title="Download Receipt PDF"
                       >
@@ -1692,11 +1533,11 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                         onChange={(e) => setPaymentMethod(e.target.value as any)}
                         className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3.5 py-2 text-white outline-none text-xs font-bold cursor-pointer"
                       >
-                        <option value="cash">💵 Cash (نقد)</option>
-                        <option value="card">💳 Card / Credit Card</option>
-                        <option value="bank">🏦 Bank Transfer</option>
-                        <option value="credit">📋 Credit / Udhaar (قرض / ادھار)</option>
-                        <option value="other">🔄 Other</option>
+                        <option value="cash">💵 {t.cash}</option>
+                        <option value="card">💳 {t.card}</option>
+                        <option value="bank">🏦 {t.bank}</option>
+                        <option value="credit">📋 {t.credit}</option>
+                        <option value="other">🔄 {t.other}</option>
                       </select>
                     </div>
 
@@ -1763,8 +1604,8 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                         </div>
                       )}
 
-                      {/* VAT / Tax Toggle */}
-                      {saleType === 'itemized' && (
+                      {/* VAT / Tax Toggle (hidden when merchant taxRate is 0) */}
+                      {saleType === 'itemized' && (parseFloat(vatRate) || 0) > 0 && (
                         <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-900">
                           <div className="flex items-center gap-2">
                             <input
@@ -1798,7 +1639,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                         </span>
                       </div>
                       <span className="text-[10px] font-extrabold text-indigo-300 bg-indigo-950 border border-indigo-800/40 px-2.5 py-1 rounded-lg uppercase">
-                        {paymentMethod === 'credit' ? 'Credit Sale' : 'Paid'}
+                        {paymentMethod === 'credit' ? t.credit : t.paid}
                       </span>
                     </div>
                   </div>
@@ -1882,7 +1723,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                 <div className="sm:text-right">
                   <span className="text-[10px] text-slate-400 block font-bold">Payment Method</span>
                   <span className="text-xs font-extrabold uppercase text-indigo-300 bg-indigo-950/80 px-2.5 py-1 rounded-lg border border-indigo-800/40 inline-block mt-0.5">
-                    {receiptSuccessSale.paymentMethod === 'credit' ? '📋 Credit / Udhaar' : `💳 ${receiptSuccessSale.paymentMethod}`}
+                    {receiptSuccessSale.paymentMethod === 'credit' ? `📋 ${t.credit}` : `💳 ${t[receiptSuccessSale.paymentMethod as keyof typeof t] || receiptSuccessSale.paymentMethod}`}
                   </span>
                 </div>
               </div>
@@ -1984,11 +1825,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
             <div className="bg-slate-950 px-4 py-3 sm:px-6 sm:py-4 border-t border-slate-800 shrink-0 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
               <button
                 type="button"
-                onClick={() => {
-                  if (receiptSuccessSale.invoiceId) {
-                    handleDownloadInvoice(receiptSuccessSale.invoiceId);
-                  }
-                }}
+                onClick={() => handleDownloadSalePDF(receiptSuccessSale)}
                 className="w-full sm:w-auto px-4 py-2.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-emerald-500/30 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
               >
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
@@ -2048,7 +1885,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                 <div className="sm:text-right">
                   <span className="text-[10px] text-slate-400 block font-bold">Payment Method</span>
                   <span className="text-xs font-extrabold uppercase text-indigo-300 bg-indigo-950/80 px-2.5 py-1 rounded-lg border border-indigo-800/40 inline-block mt-0.5">
-                    {detailSale.paymentMethod === 'credit' ? '📋 Credit / Udhaar' : `💳 ${detailSale.paymentMethod}`}
+                    {detailSale.paymentMethod === 'credit' ? `📋 ${t.credit}` : `💳 ${t[detailSale.paymentMethod as keyof typeof t] || detailSale.paymentMethod}`}
                   </span>
                 </div>
               </div>
@@ -2156,11 +1993,7 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
             <div className="bg-slate-950 px-4 py-3 sm:px-6 sm:py-4 border-t border-slate-800 shrink-0 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
               <button
                 type="button"
-                onClick={() => {
-                  if (detailSale.invoiceId) {
-                    handleDownloadInvoice(detailSale.invoiceId);
-                  }
-                }}
+                onClick={() => handleDownloadSalePDF(detailSale)}
                 className="w-full sm:w-auto px-4 py-2.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-emerald-500/30 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
               >
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
@@ -2233,11 +2066,11 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                       onChange={(e) => setEditPaymentMethod(e.target.value as any)}
                       className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3.5 py-2 text-white outline-none text-xs font-bold"
                     >
-                      <option value="cash">💵 Cash</option>
-                      <option value="card">💳 Card</option>
-                      <option value="bank">🏦 Bank Transfer</option>
-                      <option value="credit">📋 Credit / Udhaar</option>
-                      <option value="other">🔄 Other</option>
+                      <option value="cash">💵 {t.cash}</option>
+                      <option value="card">💳 {t.card}</option>
+                      <option value="bank">🏦 {t.bank}</option>
+                      <option value="credit">📋 {t.credit}</option>
+                      <option value="other">🔄 {t.other}</option>
                     </select>
                   </div>
                 </div>

@@ -18,12 +18,48 @@ const KEYS = {
   CUSTOM_INVITES: 'biz_suite_custom_invites',
 };
 
+const memoryStorageFallback = new Map<string, string>();
+
+function safeGetItem(key: string): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const val = window.localStorage.getItem(key);
+      if (val !== null) return val;
+    }
+  } catch {
+    // Restricted iframe / incognito SecurityError fallback
+  }
+  return memoryStorageFallback.get(key) ?? null;
+}
+
+function safeSetItem(key: string, value: string): void {
+  memoryStorageFallback.set(key, value);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore SecurityError / QuotaExceededError so app keeps running cleanly
+  }
+}
+
+function safeRemoveItem(key: string): void {
+  memoryStorageFallback.delete(key);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore SecurityError
+  }
+}
+
 // Seed initial Demo Tenant if nothing exists
 export function initializeDatabase() {
   let tenants = getTenants();
   
   // Ensure tenant-demo ALWAYS exists as the principal sandbox tenant
-  const hasDemo = tenants.some(t => t.id === 'tenant-demo' || t.email.toLowerCase() === 'demo@business.com');
+  const hasDemo = tenants.some(t => t && (t.id === 'tenant-demo' || (t.email || '').toLowerCase() === 'demo@business.com'));
   if (!hasDemo) {
     const demoTenant: UserTenant = {
       id: 'tenant-demo',
@@ -46,18 +82,23 @@ export function initializeDatabase() {
       createdAt: '2026-01-01'
     };
     tenants.unshift(demoTenant);
-    localStorage.setItem(KEYS.TENANTS, JSON.stringify(tenants));
+    safeSetItem(KEYS.TENANTS, JSON.stringify(tenants));
   }
 
-  // Ensure Apex Enterprise Solutions has active sample demo records seeded
+  // Ensure Apex Enterprise Solutions has active sample demo records seeded (unless explicitly reset by user)
+  const resetMapStr = safeGetItem('biz_suite_tenant_resets');
+  let resetMap: Record<string, number> = {};
+  try {
+    if (resetMapStr) resetMap = JSON.parse(resetMapStr) || {};
+  } catch {}
   const currentDemoCustomers = getCustomers('tenant-demo');
-  if (currentDemoCustomers.length === 0) {
+  if (currentDemoCustomers.length === 0 && !resetMap['tenant-demo']) {
     seedDemoDataForTenant('tenant-demo');
   }
 
   // Ensure high-critical super admin irfanksaeed@gmail.com has a master admin account
   const irfanEmail = 'irfanksaeed@gmail.com';
-  const hasIrfan = tenants.some(t => t.email.toLowerCase() === irfanEmail);
+  const hasIrfan = tenants.some(t => t && (t.email || '').toLowerCase() === irfanEmail);
   if (!hasIrfan) {
     const irfanTenant: UserTenant = {
       id: 'tenant-irfan',
@@ -80,15 +121,23 @@ export function initializeDatabase() {
       createdAt: '2026-05-26'
     };
     tenants.push(irfanTenant);
-    localStorage.setItem(KEYS.TENANTS, JSON.stringify(tenants));
+    safeSetItem(KEYS.TENANTS, JSON.stringify(tenants));
   }
 
   // Preserve approval flags so Super Admin maintains full review authority over all registrations
 }
 
 function getStorageArray<T>(key: string): T[] {
-  const data = localStorage.getItem(key);
-  return data ? JSON.parse(data) : [];
+  try {
+    const data = safeGetItem(key);
+    if (!data) return [];
+    const parsed = JSON.parse(data);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.warn(`Corrupted local storage array for "${key}", resetting cleanly:`, err);
+    safeRemoveItem(key);
+    return [];
+  }
 }
 
 function getApiUrl(path: string): string {
@@ -109,117 +158,383 @@ function getApiUrl(path: string): string {
   return (origin && origin !== 'null') ? `${origin}${path}` : path;
 }
 
-export async function pushServerSync(): Promise<void> {
+const ALL_SYNC_KEYS = [
+  'biz_suite_tenants',
+  'biz_suite_customers',
+  'biz_suite_products',
+  'biz_suite_invoices',
+  'biz_suite_sales',
+  'biz_suite_expenses',
+  'biz_suite_access_logs',
+  'biz_suite_support_chats',
+  'biz_suite_active_sessions',
+  'biz_suite_purchases',
+  'biz_suite_customer_payments',
+  'biz_suite_customer_returns',
+  'biz_suite_custom_invites',
+  'biz_suite_tenant_resets',
+  'biz_suite_deleted_ids',
+  'biz_suite_require_admin_approval'
+];
+
+const ARRAY_SYNC_KEYS = [
+  'biz_suite_tenants',
+  'biz_suite_customers',
+  'biz_suite_products',
+  'biz_suite_invoices',
+  'biz_suite_sales',
+  'biz_suite_expenses',
+  'biz_suite_access_logs',
+  'biz_suite_support_chats',
+  'biz_suite_active_sessions',
+  'biz_suite_purchases',
+  'biz_suite_customer_payments',
+  'biz_suite_customer_returns',
+  'biz_suite_custom_invites'
+];
+
+interface DeletedRegistry {
+  records: Record<string, Record<string, number>>;
+  clearedLogsAt?: number;
+}
+
+function getDeletedRegistry(): DeletedRegistry {
   try {
-    const dbData: Record<string, any> = {};
-    const SYNC_KEYS = [
-      'biz_suite_tenants',
-      'biz_suite_customers',
-      'biz_suite_products',
-      'biz_suite_invoices',
-      'biz_suite_sales',
-      'biz_suite_expenses',
-      'biz_suite_access_logs',
-      'biz_suite_support_chats',
-      'biz_suite_active_sessions',
-      'biz_suite_purchases',
-      'biz_suite_custom_invites'
-    ];
-    SYNC_KEYS.forEach(key => {
-      const val = localStorage.getItem(key);
-      if (val) {
-        try {
-          dbData[key] = JSON.parse(val);
-        } catch (e) {
+    const raw = safeGetItem('biz_suite_deleted_ids');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          records: parsed.records && typeof parsed.records === 'object' ? parsed.records : {},
+          clearedLogsAt: parsed.clearedLogsAt ? Number(parsed.clearedLogsAt) : undefined
+        };
+      }
+    }
+  } catch {}
+  return { records: {} };
+}
+
+function recordTombstones(storageKey: string, ids: string[]): void {
+  if (!ids || ids.length === 0) return;
+  try {
+    const reg = getDeletedRegistry();
+    if (!reg.records[storageKey]) reg.records[storageKey] = {};
+    const now = Date.now();
+    ids.forEach(id => {
+      if (id) reg.records[storageKey][id] = now;
+    });
+    // Trim old keys > 1500 entries
+    const entries = Object.entries(reg.records[storageKey]);
+    if (entries.length > 1500) {
+      entries.sort((a, b) => b[1] - a[1]);
+      reg.records[storageKey] = Object.fromEntries(entries.slice(0, 1500));
+    }
+    safeSetItem('biz_suite_deleted_ids', JSON.stringify(reg));
+  } catch {}
+}
+
+function recordClearedAccessLogs(): void {
+  try {
+    const reg = getDeletedRegistry();
+    reg.clearedLogsAt = Date.now();
+    safeSetItem('biz_suite_deleted_ids', JSON.stringify(reg));
+  } catch {}
+}
+
+function stampUpdated<T extends Record<string, any>>(item: T, prevItem?: Record<string, any>): T {
+  const prevMs = prevItem ? getItemTimestampMs(prevItem) : 0;
+  const currentMs = getItemTimestampMs(item);
+  const nextMs = Math.max(Date.now(), prevMs + 1000, currentMs + 1);
+  return {
+    ...item,
+    updatedAt: new Date(nextMs).toISOString()
+  };
+}
+
+function getRecordId(item: any): string | null {
+  if (!item || typeof item !== 'object') return null;
+  return item.id || (item.userId ? `${item.userId}-${item.email}` : null);
+}
+
+function getItemTimestampMs(item: any): number {
+  const raw = item?.updatedAt || item?.lastActiveTime || item?.createdAt || item?.timestamp || '';
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function buildSyncPayload(): { dbData: Record<string, any>; headers: Record<string, string> } {
+  const dbData: Record<string, any> = {};
+  ALL_SYNC_KEYS.forEach(key => {
+    const val = safeGetItem(key);
+    if (val !== null) {
+      try {
+        dbData[key] = JSON.parse(val);
+      } catch (e) {
+        if (key === 'biz_suite_require_admin_approval') {
+          dbData[key] = val;
+        } else {
           console.error('JSON parse fail for key', key, e);
         }
       }
-    });
+    }
+  });
 
-    const reqHeaders: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
-    try {
-      const activeUser = getActiveUser();
-      if (activeUser && activeUser.role === 'admin') {
-        reqHeaders['x-caller-role'] = 'admin';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json'
+  };
+  try {
+    const activeUser = getActiveUser();
+    const isAdminUser =
+      !!activeUser &&
+      (activeUser.role === 'admin' ||
+        (activeUser.email || '').toLowerCase() === 'irfanksaeed@gmail.com' ||
+        (activeUser.email || '').toLowerCase() === 'admin@business.com');
+    let isImpersonatingAdmin = false;
+    if (!isAdminUser) {
+      const origRaw = safeGetItem('biz_suite_original_admin');
+      if (origRaw) {
+        const orig = JSON.parse(origRaw);
+        if (orig && (orig.role === 'admin' || (orig.email || '').toLowerCase() === 'irfanksaeed@gmail.com')) {
+          isImpersonatingAdmin = true;
+        }
       }
-    } catch (e) {
-      // ignore
     }
+    if (isAdminUser || isImpersonatingAdmin) {
+      headers['x-caller-role'] = 'admin';
+    }
+  } catch {}
 
-    const res = await fetch(getApiUrl('/api/db'), {
-      method: 'POST',
-      headers: reqHeaders,
-      body: JSON.stringify(dbData)
-    });
-    if (!res.ok) {
-      console.warn('POST sync returned non-ok status:', res.status);
+  return { dbData, headers };
+}
+
+let activePushPromise: Promise<void> | null = null;
+let pendingResyncAfterPush = false;
+let syncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let hasUnsyncedChanges = false;
+
+export async function pushServerSync(): Promise<void> {
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
+  if (activePushPromise) {
+    pendingResyncAfterPush = true;
+    return activePushPromise;
+  }
+
+  hasUnsyncedChanges = false;
+  activePushPromise = (async () => {
+    try {
+      const { dbData, headers } = buildSyncPayload();
+      const res = await fetch(getApiUrl('/api/db'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(dbData)
+      });
+      if (!res.ok) {
+        hasUnsyncedChanges = true;
+        console.warn('POST sync returned non-ok status:', res.status);
+      }
+    } catch (err: any) {
+      hasUnsyncedChanges = true;
+      console.warn('Background cloud database synchronization is currently offline: local storage is functioning correctly.', err.message || err);
+    } finally {
+      activePushPromise = null;
+      if (pendingResyncAfterPush) {
+        pendingResyncAfterPush = false;
+        pushServerSync().catch(() => {});
+      }
     }
-  } catch (err: any) {
-    console.warn('Background cloud database synchronization is currently offline: local storage is functioning correctly.', err.message || err);
+  })();
+
+  return activePushPromise;
+}
+
+export function flushServerSyncKeepalive(): void {
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+    hasUnsyncedChanges = true;
+  }
+  if (!hasUnsyncedChanges) return;
+  hasUnsyncedChanges = false;
+  try {
+    const { dbData, headers } = buildSyncPayload();
+    fetch(getApiUrl('/api/db'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(dbData),
+      keepalive: true
+    }).catch(() => {});
+  } catch {}
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => flushServerSyncKeepalive());
+  window.addEventListener('beforeunload', () => flushServerSyncKeepalive());
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushServerSyncKeepalive();
+      }
+    });
   }
 }
 
 export function triggerServerSync(): void {
-  pushServerSync().catch(err => {
-    console.warn('Global trigger sync failed to execute context:', err);
-  });
+  hasUnsyncedChanges = true;
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+  }
+  syncDebounceTimer = setTimeout(() => {
+    syncDebounceTimer = null;
+    pushServerSync().catch(err => {
+      console.warn('Global trigger sync failed to execute context:', err);
+    });
+  }, 350);
 }
 
-export async function pullServerSync(): Promise<void> {
+export function mergeCloudStateIntoLocal(cloudDb: Record<string, any>): boolean {
+  if (!cloudDb || typeof cloudDb !== 'object') return false;
+
+  // 1. Merge tenant reset timestamps
+  const cloudResets: Record<string, number> =
+    cloudDb.biz_suite_tenant_resets && typeof cloudDb.biz_suite_tenant_resets === 'object'
+      ? cloudDb.biz_suite_tenant_resets
+      : {};
+  let mergedResets: Record<string, number> = { ...cloudResets };
   try {
-    const res = await fetch(getApiUrl('/api/db'));
+    const localResetsStr = safeGetItem('biz_suite_tenant_resets');
+    const localResets = localResetsStr ? JSON.parse(localResetsStr) : {};
+    for (const [tid, ts] of Object.entries(localResets)) {
+      mergedResets[tid] = Math.max(Number(mergedResets[tid] || 0), Number(ts || 0));
+    }
+    safeSetItem('biz_suite_tenant_resets', JSON.stringify(mergedResets));
+  } catch {}
+
+  // 2. Merge deletion tombstones
+  const localDeleted = getDeletedRegistry();
+  const cloudDeletedRaw = cloudDb.biz_suite_deleted_ids;
+  const cloudDeleted: DeletedRegistry =
+    cloudDeletedRaw && typeof cloudDeletedRaw === 'object'
+      ? {
+          records: cloudDeletedRaw.records && typeof cloudDeletedRaw.records === 'object' ? cloudDeletedRaw.records : {},
+          clearedLogsAt: cloudDeletedRaw.clearedLogsAt ? Number(cloudDeletedRaw.clearedLogsAt) : undefined
+        }
+      : { records: {} };
+
+  const mergedDeleted: DeletedRegistry = { records: {} };
+  const allDelKeys = new Set([...Object.keys(localDeleted.records), ...Object.keys(cloudDeleted.records)]);
+  for (const k of allDelKeys) {
+    const combined: Record<string, number> = { ...(cloudDeleted.records[k] || {}) };
+    for (const [id, ts] of Object.entries(localDeleted.records[k] || {})) {
+      combined[id] = Math.max(Number(combined[id] || 0), Number(ts || 0));
+    }
+    if (Object.keys(combined).length > 0) mergedDeleted.records[k] = combined;
+  }
+  const maxCleared = Math.max(localDeleted.clearedLogsAt || 0, cloudDeleted.clearedLogsAt || 0);
+  if (maxCleared > 0) mergedDeleted.clearedLogsAt = maxCleared;
+  safeSetItem('biz_suite_deleted_ids', JSON.stringify(mergedDeleted));
+
+  let hasNewLocalChanges =
+    JSON.stringify(mergedDeleted) !== JSON.stringify(cloudDeleted) ||
+    JSON.stringify(mergedResets) !== JSON.stringify(cloudResets);
+
+  // 3. Merge scalar approval setting
+  if (cloudDb.biz_suite_require_admin_approval !== undefined && safeGetItem('biz_suite_require_admin_approval') === null) {
+    safeSetItem('biz_suite_require_admin_approval', String(cloudDb.biz_suite_require_admin_approval));
+  }
+
+  const isDeletedOrStale = (key: string, item: any): boolean => {
+    if (!item) return true;
+    if (key === 'biz_suite_access_logs' && mergedDeleted.clearedLogsAt) {
+      const ts = item.timestamp ? Date.parse(item.timestamp) : 0;
+      if (!ts || Number.isNaN(ts) || ts <= mergedDeleted.clearedLogsAt) return true;
+    }
+    const id = getRecordId(item);
+    if (id && mergedDeleted.records[key]?.[id]) {
+      const deletedAt = Number(mergedDeleted.records[key][id]);
+      const itemTs = getItemTimestampMs(item);
+      if (!itemTs || deletedAt >= itemTs) return true;
+    }
+    if (
+      key !== 'biz_suite_tenants' &&
+      key !== 'biz_suite_access_logs' &&
+      key !== 'biz_suite_support_chats' &&
+      key !== 'biz_suite_active_sessions' &&
+      key !== 'biz_suite_custom_invites'
+    ) {
+      const tid = item.tenantId;
+      if (tid && mergedResets[tid]) {
+        const itemTs = getItemTimestampMs(item);
+        if (!itemTs || itemTs <= Number(mergedResets[tid])) return true;
+      }
+    }
+    return false;
+  };
+
+  // 4. Merge array collections preserving newer edits & avoiding resurrection of deleted records
+  ARRAY_SYNC_KEYS.forEach(key => {
+    const cloudArr = Array.isArray(cloudDb[key]) ? cloudDb[key] : [];
+    const localStr = safeGetItem(key);
+    let localArr: any[] = [];
+    if (localStr) {
+      try {
+        const parsed = JSON.parse(localStr);
+        if (Array.isArray(parsed)) localArr = parsed;
+      } catch {}
+    }
+
+    if (cloudArr.length === 0 && localArr.length === 0) return;
+
+    const map = new Map<string, any>();
+    cloudArr.forEach((item: any) => {
+      if (!isDeletedOrStale(key, item)) {
+        const id = getRecordId(item);
+        if (id) map.set(id, item);
+      }
+    });
+
+    localArr.forEach((item: any) => {
+      if (isDeletedOrStale(key, item)) return;
+      const id = getRecordId(item);
+      if (!id) return;
+      const cloudExisting = map.get(id);
+      if (!cloudExisting) {
+        map.set(id, item);
+        hasNewLocalChanges = true;
+      } else {
+        const localTs = getItemTimestampMs(item);
+        const cloudTs = getItemTimestampMs(cloudExisting);
+        if (localTs > cloudTs) {
+          map.set(id, { ...cloudExisting, ...item });
+          hasNewLocalChanges = true;
+        }
+      }
+    });
+
+    let merged = Array.from(map.values());
+    if (key === 'biz_suite_access_logs') {
+      merged.sort((a, b) => (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0));
+      merged = merged.slice(0, 200);
+    }
+    safeSetItem(key, JSON.stringify(merged));
+  });
+
+  return hasNewLocalChanges;
+}
+
+export async function pullServerSync(force: boolean = false): Promise<void> {
+  try {
+    if (hasUnsyncedChanges || syncDebounceTimer !== null || activePushPromise !== null) {
+      await pushServerSync().catch(() => {});
+    }
+    const endpoint = force ? '/api/db?force=1' : '/api/db';
+    const res = await fetch(getApiUrl(endpoint));
     if (res.ok) {
       const cloudDb = await res.json();
-      const SYNC_KEYS = [
-        'biz_suite_tenants',
-        'biz_suite_customers',
-        'biz_suite_products',
-        'biz_suite_invoices',
-        'biz_suite_sales',
-        'biz_suite_expenses',
-        'biz_suite_access_logs',
-        'biz_suite_support_chats',
-        'biz_suite_active_sessions',
-        'biz_suite_purchases',
-        'biz_suite_custom_invites'
-      ];
-      let hasNewLocalRecords = false;
-      SYNC_KEYS.forEach(key => {
-        if (cloudDb && Array.isArray(cloudDb[key])) {
-          const cloudArr = cloudDb[key];
-          const localStr = localStorage.getItem(key);
-          if (localStr) {
-            try {
-              const localArr = JSON.parse(localStr);
-              if (Array.isArray(localArr) && localArr.length > 0) {
-                const map = new Map<string, any>();
-                // Cloud items first
-                cloudArr.forEach((item: any) => {
-                  if (item) {
-                    const id = item.id || (item.userId ? `${item.userId}-${item.email}` : null);
-                    if (id) map.set(id, item);
-                  }
-                });
-                // Local items merged if missing in cloud
-                localArr.forEach((item: any) => {
-                  if (item) {
-                    const id = item.id || (item.userId ? `${item.userId}-${item.email}` : null);
-                    if (id && !map.has(id)) {
-                      map.set(id, item);
-                      hasNewLocalRecords = true;
-                    }
-                  }
-                });
-                localStorage.setItem(key, JSON.stringify(Array.from(map.values())));
-                return;
-              }
-            } catch (e) {}
-          }
-          localStorage.setItem(key, JSON.stringify(cloudArr));
-        }
-      });
+      const hasNewLocalRecords = mergeCloudStateIntoLocal(cloudDb);
       if (hasNewLocalRecords) {
         pushServerSync().catch(() => {});
       }
@@ -246,7 +561,7 @@ export function notifyDbUpdate(): void {
 }
 
 function setStorageArray<T>(key: string, data: T[]): void {
-  localStorage.setItem(key, JSON.stringify(data));
+  safeSetItem(key, JSON.stringify(data));
   triggerServerSync();
   notifyDbUpdate();
 }
@@ -276,18 +591,17 @@ export function logAccess(
       userAgent: typeof window !== 'undefined' ? window.navigator.userAgent : undefined
     };
     
-    // Maintain a maximum of 300 logs for display to avoid storage bloat
-    const updated = [newLog, ...logs].slice(0, 300);
+    // Maintain a maximum of 200 logs for display to avoid storage bloat
+    const updated = [newLog, ...logs].slice(0, 200);
     setStorageArray(KEYS.ACCESS_LOGS, updated);
-    triggerServerSync();
   } catch (err) {
     console.error('Failed to append access log', err);
   }
 }
 
 export function clearAccessLogs(): void {
+  recordClearedAccessLogs();
   setStorageArray(KEYS.ACCESS_LOGS, []);
-  triggerServerSync();
 }
 
 export function logTenantAction(tenantId: string, action: string): void {
@@ -314,10 +628,12 @@ export function adminToggleCustomerBlockGlobal(customerId: string): boolean {
   const allCustomers = getCustomersGlobal();
   const index = allCustomers.findIndex(c => c.id === customerId);
   if (index !== -1) {
-    const cust = allCustomers[index];
-    cust.isBlocked = !cust.isBlocked;
-    localStorage.setItem(KEYS.CUSTOMERS, JSON.stringify(allCustomers));
-    triggerServerSync();
+    const prev = allCustomers[index];
+    const cust = stampUpdated({ ...prev, isBlocked: !prev.isBlocked }, prev);
+    allCustomers[index] = cust;
+    setStorageArray(KEYS.CUSTOMERS, allCustomers);
+    logAccess('customer', cust.id, cust.name, cust.email || 'None', `Super Admin ${cust.isBlocked ? 'blocked' : 'unblocked'} customer portal access`);
+    pushServerSync().catch(() => {});
     return cust.isBlocked || false;
   }
   return false;
@@ -327,24 +643,144 @@ export function adminToggleCustomerApprovalGlobal(customerId: string): boolean {
   const allCustomers = getCustomersGlobal();
   const index = allCustomers.findIndex(c => c.id === customerId);
   if (index !== -1) {
-    const cust = allCustomers[index];
-    cust.isApproved = cust.isApproved !== false ? false : true;
-    localStorage.setItem(KEYS.CUSTOMERS, JSON.stringify(allCustomers));
-    triggerServerSync();
+    const current = allCustomers[index];
+    const cust = stampUpdated({ ...current, isApproved: current.isApproved !== false ? false : true }, current);
+    allCustomers[index] = cust;
+    setStorageArray(KEYS.CUSTOMERS, allCustomers);
+    logAccess('customer', cust.id, cust.name, cust.email || 'None', `Super Admin ${cust.isApproved ? 'approved' : 'revoked approval for'} customer account`);
+    pushServerSync().catch(() => {});
     return cust.isApproved || false;
   }
   return false;
 }
 
+export function isCustomerAccessExpired(customer: Customer): boolean {
+  if (!customer.accessExpiresAt) return false;
+  const expMs = customer.accessExpiresAt.includes('T')
+    ? new Date(customer.accessExpiresAt).getTime()
+    : new Date(customer.accessExpiresAt + 'T23:59:59').getTime();
+  return !Number.isNaN(expMs) && expMs <= Date.now();
+}
+
+export function adminUpdateCustomerAccessTime(
+  customerId: string,
+  options: {
+    accessExpiresAt?: string;
+    isPermanent?: boolean;
+    isBlocked?: boolean;
+    isApproved?: boolean;
+  }
+): Customer | null {
+  const allCustomers = getCustomersGlobal();
+  const idx = allCustomers.findIndex(c => c.id === customerId);
+  if (idx === -1) return null;
+
+  const current = allCustomers[idx];
+  const updated: Customer = stampUpdated({
+    ...current,
+    accessExpiresAt: options.isPermanent
+      ? undefined
+      : options.accessExpiresAt !== undefined
+      ? options.accessExpiresAt || undefined
+      : current.accessExpiresAt,
+    isBlocked: options.isBlocked !== undefined ? options.isBlocked : current.isBlocked,
+    isApproved: options.isApproved !== undefined ? options.isApproved : current.isApproved,
+  });
+
+  allCustomers[idx] = updated;
+  setStorageArray(KEYS.CUSTOMERS, allCustomers);
+  logAccess(
+    'customer',
+    updated.id,
+    updated.name,
+    updated.email || 'None',
+    `Super Admin updated customer access validity: Expiry=${updated.accessExpiresAt || 'Permanent'}`
+  );
+  return updated;
+}
+
+export function adminExtendCustomerAccess(
+  customerId: string,
+  extension: '24h' | '7d' | '30d' | '90d' | '180d' | '365d' | 'permanent' | string
+): Customer | null {
+  const allCustomers = getCustomersGlobal();
+  const customer = allCustomers.find(c => c.id === customerId);
+  if (!customer) return null;
+
+  const now = Date.now();
+  const existingMs = customer.accessExpiresAt
+    ? (customer.accessExpiresAt.includes('T')
+        ? new Date(customer.accessExpiresAt).getTime()
+        : new Date(customer.accessExpiresAt + 'T23:59:59').getTime())
+    : 0;
+  const baseTime = existingMs > now ? existingMs : now;
+
+  let newExpiry: string | undefined = undefined;
+  let isPermanent = false;
+
+  switch (extension) {
+    case '24h':
+      newExpiry = new Date(baseTime + 24 * 60 * 60 * 1000).toISOString();
+      break;
+    case '7d':
+      newExpiry = new Date(baseTime + 7 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
+      break;
+    case '30d':
+      newExpiry = new Date(baseTime + 30 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
+      break;
+    case '90d':
+      newExpiry = new Date(baseTime + 90 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
+      break;
+    case '180d':
+      newExpiry = new Date(baseTime + 180 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
+      break;
+    case '365d':
+      newExpiry = new Date(baseTime + 365 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
+      break;
+    case 'permanent':
+      isPermanent = true;
+      newExpiry = undefined;
+      break;
+    default:
+      newExpiry = extension;
+      break;
+  }
+
+  return adminUpdateCustomerAccessTime(customerId, {
+    accessExpiresAt: newExpiry,
+    isPermanent,
+    isBlocked: false,
+  });
+}
+
+export function adminDeleteCustomerGlobal(customerId: string): void {
+  const allCustomers = getCustomersGlobal();
+  const target = allCustomers.find(c => c.id === customerId);
+  const retained = allCustomers.filter(c => c.id !== customerId);
+  recordTombstones(KEYS.CUSTOMERS, [customerId]);
+  setStorageArray(KEYS.CUSTOMERS, retained);
+
+  // Prune active session if deleted customer was online
+  const sessions = getStorageArray<ActiveSession>(KEYS.ACTIVE_SESSIONS);
+  const filteredSessions = sessions.filter(s => s.userId !== customerId);
+  if (filteredSessions.length !== sessions.length) {
+    setStorageArray(KEYS.ACTIVE_SESSIONS, filteredSessions);
+  }
+
+  if (target) {
+    logAccess('customer', customerId, target.name, target.email || 'None', 'Super Admin deleted customer account globally');
+  }
+}
+
 // User Registrations & Approval Policies
 export function getRequireAdminApprovalSetting(): boolean {
-  const saved = localStorage.getItem('biz_suite_require_admin_approval');
+  const saved = safeGetItem('biz_suite_require_admin_approval');
   if (saved === null) return true; // Default: Require Super Admin Approval for all permanent accounts
   return saved === 'true';
 }
 
 export function setRequireAdminApprovalSetting(required: boolean): void {
-  localStorage.setItem('biz_suite_require_admin_approval', String(required));
+  safeSetItem('biz_suite_require_admin_approval', String(required));
   triggerServerSync();
 }
 
@@ -365,48 +801,81 @@ export function registerTenant(tenant: UserTenant, bypassApproval: boolean = fal
   // Strict Security Policy: All new registrations MUST be approved by Super Admin unless registered via a pre-approved custom invite token
   const requiresApproval = !bypassApproval && !isSpecialAdmin;
 
-  const preparedTenant: UserTenant = {
+  const nowIso = new Date().toISOString();
+  const preparedTenant: UserTenant = stampUpdated({
     ...tenant,
     role: isSpecialAdmin ? 'admin' : (tenant.role || 'user'),
     isActive: tenant.isActive !== false,
     isApproved: bypassApproval ? true : (isSpecialAdmin ? true : false),
     subscriptionStatus: tenant.subscriptionStatus || 'active',
-    subscriptionExpiry: tenant.subscriptionExpiry !== undefined ? tenant.subscriptionExpiry : '2027-12-31', // Default 1 year subscription if not specified
-    createdAt: tenant.createdAt || new Date().toISOString().split('T')[0]
-  };
+    subscriptionExpiry: bypassApproval
+      ? tenant.subscriptionExpiry
+      : (tenant.subscriptionExpiry !== undefined ? tenant.subscriptionExpiry : '2027-12-31'),
+    createdAt: tenant.createdAt || nowIso
+  });
 
   tenants.push(preparedTenant);
   setStorageArray(KEYS.TENANTS, tenants);
-  triggerServerSync();
+  logAccess('merchant', preparedTenant.id, preparedTenant.companyName, preparedTenant.email, `Registered new business account (${preparedTenant.isApproved ? 'Pre-approved' : 'Pending Admin Approval'})`);
+  pushServerSync().catch(() => {});
   
   return { success: true, requiresApproval: !preparedTenant.isApproved, createdTenant: preparedTenant };
 }
 
-export function adminUpdateTenant(updated: UserTenant): void {
+export function adminUpdateTenant(updated: UserTenant): boolean {
   const tenants = getTenants();
+  const normalizedEmail = (updated.email || '').trim().toLowerCase();
+  const normalizedCompany = (updated.companyName || '').trim();
+  if (!normalizedEmail || !normalizedCompany) return false;
+
+  // Prevent email collision with another existing tenant
+  if (tenants.some(t => t.id !== updated.id && t.email.trim().toLowerCase() === normalizedEmail)) {
+    return false;
+  }
+
   const idx = tenants.findIndex(t => t.id === updated.id);
   if (idx !== -1) {
-    tenants[idx] = updated;
+    const prev = tenants[idx];
+    const stamped = stampUpdated({
+      ...updated,
+      email: normalizedEmail,
+      companyName: normalizedCompany,
+    }, prev);
+    tenants[idx] = stamped;
     setStorageArray(KEYS.TENANTS, tenants);
     
     // If updating currently logged in user, refresh their session
     const active = getActiveUser();
-    if (active && active.id === updated.id) {
-      setActiveUser(updated);
+    if (active && active.id === stamped.id) {
+      setActiveUser(stamped);
     }
-    triggerServerSync();
+    logAccess('merchant', stamped.id, stamped.companyName, stamped.email, 'Super Admin updated tenant account settings/profile');
+    pushServerSync().catch(() => {});
+    return true;
   }
+  return false;
 }
 
 // Full admin delete power: purge tenant database and all segregated tables (invoices, sales, expenses, etc.)
 export function adminDeleteTenant(tenantId: string): void {
   const tenants = getTenants();
+  const target = tenants.find(t => t.id === tenantId);
   const filteredTenants = tenants.filter(t => t.id !== tenantId);
+  recordTombstones(KEYS.TENANTS, [tenantId]);
   setStorageArray(KEYS.TENANTS, filteredTenants);
 
-  //Segregated tables cleanup to guarantee clean storage hygiene
+  // Remove any active sessions for the purged tenant
+  const sessions = getStorageArray<ActiveSession>(KEYS.ACTIVE_SESSIONS);
+  const filteredSessions = sessions.filter(s => s.userId !== tenantId);
+  if (filteredSessions.length !== sessions.length) {
+    setStorageArray(KEYS.ACTIVE_SESSIONS, filteredSessions);
+  }
+
+  // Segregated tables cleanup to guarantee clean storage hygiene & record tombstones
   const purgeSegregated = (storageKey: string) => {
     const items = getStorageArray<{ id: string; tenantId: string }>(storageKey);
+    const removedIds = items.filter(item => item.tenantId === tenantId).map(item => item.id).filter(Boolean);
+    if (removedIds.length > 0) recordTombstones(storageKey, removedIds);
     const retained = items.filter(item => item.tenantId !== tenantId);
     setStorageArray(storageKey, retained);
   };
@@ -416,18 +885,34 @@ export function adminDeleteTenant(tenantId: string): void {
   purgeSegregated(KEYS.INVOICES);
   purgeSegregated(KEYS.SALES);
   purgeSegregated(KEYS.EXPENSES);
-  triggerServerSync();
+  purgeSegregated(KEYS.PURCHASES);
+  purgeSegregated(KEYS.CUSTOMER_PAYMENTS);
+  purgeSegregated(KEYS.CUSTOMER_RETURNS);
+  if (target) {
+    logAccess('merchant', tenantId, target.companyName, target.email, 'Super Admin permanently deleted tenant account and records');
+  }
 }
 
 // Admin custom manual registration helper
 export function adminCreateTenant(tenant: UserTenant): boolean {
   const tenants = getTenants();
-  if (tenants.some(t => t.email.toLowerCase() === tenant.email.toLowerCase())) {
+  const normalizedEmail = (tenant.email || '').trim().toLowerCase();
+  const normalizedCompany = (tenant.companyName || '').trim();
+  if (!normalizedEmail || !normalizedCompany) return false;
+
+  if (tenants.some(t => t.email.trim().toLowerCase() === normalizedEmail)) {
     return false;
   }
-  tenants.push(tenant);
+  const prepared: UserTenant = {
+    ...tenant,
+    email: normalizedEmail,
+    companyName: normalizedCompany,
+    isApproved: tenant.isApproved !== false,
+    isActive: tenant.isActive !== false,
+  };
+  tenants.push(stampUpdated(prepared));
   setStorageArray(KEYS.TENANTS, tenants);
-  triggerServerSync();
+  logAccess('merchant', prepared.id, prepared.companyName, prepared.email, 'Super Admin manually provisioned new tenant account');
   
   return true;
 }
@@ -443,16 +928,56 @@ export function adminToggleTenantApproval(tenantId: string): boolean {
   if (idx !== -1) {
     const current = tenants[idx];
     const newStatus = !current.isApproved;
-    tenants[idx] = {
+    const updated = stampUpdated({
       ...current,
       isApproved: newStatus,
       isActive: newStatus ? true : current.isActive
-    };
+    }, current);
+    tenants[idx] = updated;
     setStorageArray(KEYS.TENANTS, tenants);
-    triggerServerSync();
+    logAccess('merchant', updated.id, updated.companyName, updated.email, `Super Admin ${newStatus ? 'APPROVED' : 'REVOKED approval for'} tenant account`);
+    pushServerSync().catch(() => {});
     return true;
   }
   return false;
+}
+
+export function adminApproveAllPending(): number {
+  let approvedCount = 0;
+
+  const tenants = getTenants();
+  let tenantsChanged = false;
+  const updatedTenants = tenants.map(t => {
+    if (t.isApproved === false) {
+      approvedCount++;
+      tenantsChanged = true;
+      return stampUpdated({ ...t, isApproved: true, isActive: true }, t);
+    }
+    return t;
+  });
+  if (tenantsChanged) {
+    setStorageArray(KEYS.TENANTS, updatedTenants);
+  }
+
+  const customers = getCustomersGlobal();
+  let customersChanged = false;
+  const updatedCustomers = customers.map(c => {
+    if (c.isApproved === false) {
+      approvedCount++;
+      customersChanged = true;
+      return stampUpdated({ ...c, isApproved: true }, c);
+    }
+    return c;
+  });
+  if (customersChanged) {
+    setStorageArray(KEYS.CUSTOMERS, updatedCustomers);
+  }
+
+  if (approvedCount > 0) {
+    logAccess('merchant', 'system-admin', 'Super Admin', 'admin@omnisuite', `Super Admin bulk-approved ${approvedCount} pending registration(s)`);
+    pushServerSync().catch(() => {});
+  }
+  return approvedCount;
 }
 
 export function adminToggleTenantBlock(tenantId: string): boolean {
@@ -460,15 +985,34 @@ export function adminToggleTenantBlock(tenantId: string): boolean {
   const idx = tenants.findIndex(t => t.id === tenantId);
   if (idx !== -1) {
     const current = tenants[idx];
-    tenants[idx] = {
+    const isSuspended = !!(current.tempSuspendedUntil && (current.tempSuspendedUntil.includes('T') ? new Date(current.tempSuspendedUntil).getTime() : new Date(current.tempSuspendedUntil + 'T23:59:59').getTime()) > Date.now());
+    const nextActive = (current.isActive === false || isSuspended) ? true : false;
+    const updated = stampUpdated({
       ...current,
-      isActive: current.isActive === false ? true : false
-    };
+      isActive: nextActive,
+      tempSuspendedUntil: nextActive ? undefined : current.tempSuspendedUntil,
+      subscriptionStatus: nextActive && current.subscriptionStatus === 'inactive' ? 'active' : current.subscriptionStatus
+    }, current);
+    tenants[idx] = updated;
     setStorageArray(KEYS.TENANTS, tenants);
-    triggerServerSync();
+    logAccess('merchant', updated.id, updated.companyName, updated.email, `Super Admin ${nextActive ? 'UNBLOCKED' : 'BLOCKED'} tenant account`);
+    pushServerSync().catch(() => {});
     return true;
   }
   return false;
+}
+
+export function recordTenantLastLogin(tenantId: string): void {
+  const tenants = getTenants();
+  const idx = tenants.findIndex(t => t.id === tenantId);
+  if (idx !== -1) {
+    const prev = tenants[idx];
+    tenants[idx] = stampUpdated({
+      ...prev,
+      lastLoginTime: new Date().toISOString()
+    }, prev);
+    setStorageArray(KEYS.TENANTS, tenants);
+  }
 }
 
 export function adminToggleTenantRole(tenantId: string): boolean {
@@ -476,12 +1020,15 @@ export function adminToggleTenantRole(tenantId: string): boolean {
   const idx = tenants.findIndex(t => t.id === tenantId);
   if (idx !== -1) {
     const current = tenants[idx];
-    tenants[idx] = {
+    const nextRole: 'admin' | 'user' = current.role === 'admin' ? 'user' : 'admin';
+    const updated = stampUpdated({
       ...current,
-      role: current.role === 'admin' ? 'user' : 'admin'
-    };
+      role: nextRole
+    }, current);
+    tenants[idx] = updated;
     setStorageArray(KEYS.TENANTS, tenants);
-    triggerServerSync();
+    logAccess('merchant', updated.id, updated.companyName, updated.email, `Super Admin changed tenant role to ${nextRole.toUpperCase()}`);
+    pushServerSync().catch(() => {});
     return true;
   }
   return false;
@@ -491,45 +1038,48 @@ export function adminResetTenantPassword(tenantId: string, newPasswordSha: strin
   const tenants = getTenants();
   const idx = tenants.findIndex(t => t.id === tenantId);
   if (idx !== -1) {
-    tenants[idx] = {
-      ...tenants[idx],
+    const current = tenants[idx];
+    const updated = stampUpdated({
+      ...current,
       passwordSha: newPasswordSha
-    };
+    }, current);
+    tenants[idx] = updated;
     setStorageArray(KEYS.TENANTS, tenants);
-    triggerServerSync();
+    logAccess('merchant', updated.id, updated.companyName, updated.email, 'Super Admin reset tenant login password');
+    pushServerSync().catch(() => {});
     return true;
   }
   return false;
 }
 
 export function getActiveUser(): UserTenant | null {
-  const data = localStorage.getItem(KEYS.ACTIVE_USER);
+  const data = safeGetItem(KEYS.ACTIVE_USER);
   if (!data) return null;
   try {
     const rawUser = JSON.parse(data) as UserTenant;
     // Cross-verify with registered tenants status
     const verifiedTenant = getTenants().find(t => t.id === rawUser.id);
     if (!verifiedTenant) {
-      localStorage.removeItem(KEYS.ACTIVE_USER);
+      safeRemoveItem(KEYS.ACTIVE_USER);
       return null;
     }
     // Blocked or de-activated tenants should be logged out immediately
     if (verifiedTenant.isActive === false || verifiedTenant.isApproved === false) {
-      localStorage.removeItem(KEYS.ACTIVE_USER);
+      safeRemoveItem(KEYS.ACTIVE_USER);
       return null;
     }
     return verifiedTenant;
   } catch (e) {
-    localStorage.removeItem(KEYS.ACTIVE_USER);
+    safeRemoveItem(KEYS.ACTIVE_USER);
     return null;
   }
 }
 
 export function setActiveUser(user: UserTenant | null): void {
   if (user) {
-    localStorage.setItem(KEYS.ACTIVE_USER, JSON.stringify(user));
+    safeSetItem(KEYS.ACTIVE_USER, JSON.stringify(user));
   } else {
-    localStorage.removeItem(KEYS.ACTIVE_USER);
+    safeRemoveItem(KEYS.ACTIVE_USER);
   }
 }
 
@@ -537,7 +1087,7 @@ export function updateTenantSettings(updated: Partial<UserTenant>): UserTenant |
   const active = getActiveUser();
   if (!active) return null;
   
-  const merged: UserTenant = { ...active, ...updated };
+  const merged: UserTenant = stampUpdated({ ...active, ...updated });
   setActiveUser(merged);
   
   const tenants = getTenants();
@@ -642,10 +1192,11 @@ export function requestGuestUpgradeToPermanent(
   details: { companyName: string; email: string; phone?: string; notes?: string; password?: string }
 ): { success: boolean; message: string; updatedUser?: UserTenant } {
   const tenants = getTenants();
-  const tenant = tenants.find(t => t.id === tenantId);
-  if (!tenant) {
+  const idx = tenants.findIndex(t => t.id === tenantId);
+  if (idx === -1) {
     return { success: false, message: 'Guest account not found.' };
   }
+  const tenant = tenants[idx];
 
   // Check if email is already taken by another permanent tenant
   if (details.email && details.email.toLowerCase() !== tenant.email.toLowerCase()) {
@@ -655,19 +1206,23 @@ export function requestGuestUpgradeToPermanent(
     }
   }
 
-  tenant.companyName = details.companyName.trim() || tenant.companyName;
-  if (details.email && details.email.trim()) tenant.email = details.email.trim().toLowerCase();
-  if (details.phone) tenant.phone = details.phone.trim();
-  if (details.password) tenant.passwordSha = details.password;
-  tenant.guestUpgradeRequested = true;
-  tenant.guestUpgradeRequestedAt = new Date().toISOString();
-  tenant.guestUpgradeNotes = details.notes || 'User requested permanent account conversion from 24-hour trial.';
+  const updatedTenant: UserTenant = stampUpdated({
+    ...tenant,
+    companyName: details.companyName.trim() || tenant.companyName,
+    email: details.email && details.email.trim() ? details.email.trim().toLowerCase() : tenant.email,
+    phone: details.phone ? details.phone.trim() : tenant.phone,
+    passwordSha: details.password ? details.password : tenant.passwordSha,
+    guestUpgradeRequested: true,
+    guestUpgradeRequestedAt: new Date().toISOString(),
+    guestUpgradeNotes: details.notes || 'User requested permanent account conversion from 24-hour trial.'
+  }, tenant);
 
+  tenants[idx] = updatedTenant;
   setStorageArray(KEYS.TENANTS, tenants);
-  logAccess('merchant', tenant.id, tenant.companyName, tenant.email, `Submitted request for Permanent Account Conversion to Super Admin (Phone: ${details.phone || 'N/A'})`);
-  triggerServerSync();
+  logAccess('merchant', updatedTenant.id, updatedTenant.companyName, updatedTenant.email, `Submitted request for Permanent Account Conversion to Super Admin (Phone: ${details.phone || 'N/A'})`);
+  pushServerSync().catch(() => {});
 
-  return { success: true, message: 'Request submitted successfully to Super Admin Irfan Saeed.', updatedUser: tenant };
+  return { success: true, message: 'Request submitted successfully to Super Admin Irfan Saeed.', updatedUser: updatedTenant };
 }
 
 export function grantGuestPermanentAccess(tenantId: string, customData?: Partial<UserTenant>): UserTenant | null {
@@ -676,7 +1231,7 @@ export function grantGuestPermanentAccess(tenantId: string, customData?: Partial
   if (idx === -1) return null;
 
   const current = tenants[idx];
-  const updated: UserTenant = {
+  const updated: UserTenant = stampUpdated({
     ...current,
     ...(customData || {}),
     isGuestPass: false,
@@ -687,23 +1242,27 @@ export function grantGuestPermanentAccess(tenantId: string, customData?: Partial
     subscriptionStatus: 'active',
     subscriptionExpiry: '2027-12-31',
     role: current.role || 'user'
-  };
+  }, current);
 
   tenants[idx] = updated;
   setStorageArray(KEYS.TENANTS, tenants);
   logAccess('merchant', updated.id, updated.companyName, updated.email, 'Super Admin GRANTED Permanent Account Access to guest visitor');
-  triggerServerSync();
+  pushServerSync().catch(() => {});
 
   return updated;
 }
 
 export function dismissGuestUpgradeRequest(tenantId: string): void {
   const tenants = getTenants();
-  const tenant = tenants.find(t => t.id === tenantId);
-  if (tenant) {
-    tenant.guestUpgradeRequested = false;
+  const idx = tenants.findIndex(t => t.id === tenantId);
+  if (idx !== -1) {
+    const current = tenants[idx];
+    tenants[idx] = stampUpdated({
+      ...current,
+      guestUpgradeRequested: false
+    }, current);
     setStorageArray(KEYS.TENANTS, tenants);
-    triggerServerSync();
+    pushServerSync().catch(() => {});
   }
 }
 
@@ -712,18 +1271,18 @@ export function dismissGuestUpgradeRequest(tenantId: string): void {
 // ==========================================
 export function getCustomInvites(): CustomInvite[] {
   const list = getStorageArray<CustomInvite>(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites');
-  // Auto-mark expired tokens
   const now = Date.now();
   let changed = false;
   const updated = list.map(inv => {
     if (inv.status === 'active' && !inv.isPermanent && inv.expiresAt && new Date(inv.expiresAt).getTime() < now) {
       changed = true;
-      return { ...inv, status: 'expired' as const };
+      return stampUpdated({ ...inv, status: 'expired' as const });
     }
     return inv;
   });
   if (changed) {
-    setStorageArray(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', updated);
+    safeSetItem(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', JSON.stringify(updated));
+    triggerServerSync();
   }
   return updated;
 }
@@ -795,7 +1354,7 @@ export function createCustomInvite(data: {
       break;
   }
 
-  const newInvite: CustomInvite = {
+  const newInvite: CustomInvite = stampUpdated({
     id: tokenId,
     email: data.email.trim().toLowerCase(),
     companyName: data.companyName?.trim() || undefined,
@@ -808,12 +1367,12 @@ export function createCustomInvite(data: {
     createdAt: new Date().toISOString(),
     createdBy: 'Super Admin',
     status: 'active'
-  };
+  });
 
   list.unshift(newInvite);
   setStorageArray(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', list);
   logAccess('merchant', tokenId, data.companyName || 'New Business', data.email, `Super Admin generated custom invite link with ${durationLabel}`);
-  triggerServerSync();
+  pushServerSync().catch(() => {});
 
   return newInvite;
 }
@@ -828,11 +1387,15 @@ export function claimCustomInvite(tokenId: string, tenantId: string): boolean {
   const list = getStorageArray<CustomInvite>(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites');
   const idx = list.findIndex(inv => inv.id.toLowerCase() === tokenId.toLowerCase());
   if (idx !== -1) {
-    list[idx].status = 'used';
-    list[idx].usedAt = new Date().toISOString();
-    list[idx].usedByTenantId = tenantId;
+    const prev = list[idx];
+    list[idx] = stampUpdated({
+      ...prev,
+      status: 'used',
+      usedAt: new Date().toISOString(),
+      usedByTenantId: tenantId
+    }, prev);
     setStorageArray(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', list);
-    triggerServerSync();
+    pushServerSync().catch(() => {});
     return true;
   }
   return false;
@@ -842,9 +1405,10 @@ export function revokeCustomInvite(tokenId: string): boolean {
   const list = getStorageArray<CustomInvite>(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites');
   const idx = list.findIndex(inv => inv.id.toLowerCase() === tokenId.toLowerCase());
   if (idx !== -1) {
-    list[idx].status = 'revoked';
+    const prev = list[idx];
+    list[idx] = stampUpdated({ ...prev, status: 'revoked' }, prev);
     setStorageArray(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', list);
-    triggerServerSync();
+    pushServerSync().catch(() => {});
     return true;
   }
   return false;
@@ -852,17 +1416,20 @@ export function revokeCustomInvite(tokenId: string): boolean {
 
 export function deleteCustomInvite(tokenId: string): void {
   const list = getStorageArray<CustomInvite>(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites');
+  const removedIds = list.filter(inv => inv.id.toLowerCase() === tokenId.toLowerCase()).map(i => i.id);
+  if (removedIds.length > 0) recordTombstones(KEYS.CUSTOM_INVITES, removedIds);
   const filtered = list.filter(inv => inv.id.toLowerCase() !== tokenId.toLowerCase());
   setStorageArray(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', filtered);
-  triggerServerSync();
+  pushServerSync().catch(() => {});
 }
 
 export function clearInactiveCustomInvites(): number {
-  const list = getStorageArray<CustomInvite>(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites');
+  const list = getCustomInvites();
   const activeOnly = list.filter(inv => inv.status === 'active');
+  const removedIds = list.filter(inv => inv.status !== 'active').map(i => i.id);
+  if (removedIds.length > 0) recordTombstones(KEYS.CUSTOM_INVITES, removedIds);
   const deletedCount = list.length - activeOnly.length;
   setStorageArray(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', activeOnly);
-  triggerServerSync();
   return deletedCount;
 }
 
@@ -870,9 +1437,8 @@ export function updateCustomInvite(tokenId: string, updates: Partial<CustomInvit
   const list = getStorageArray<CustomInvite>(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites');
   const idx = list.findIndex(inv => inv.id.toLowerCase() === tokenId.toLowerCase());
   if (idx !== -1) {
-    list[idx] = { ...list[idx], ...updates };
+    list[idx] = stampUpdated({ ...list[idx], ...updates });
     setStorageArray(KEYS.CUSTOM_INVITES || 'biz_suite_custom_invites', list);
-    triggerServerSync();
     return list[idx];
   }
   return null;
@@ -898,22 +1464,44 @@ export function adminUpdateTenantAccessTime(
   if (idx === -1) return null;
 
   const current = tenants[idx];
-  const updated: UserTenant = {
+  const resolvedExpiry = options.isPermanent
+    ? undefined
+    : (options.subscriptionExpiry !== undefined ? (options.subscriptionExpiry.trim() || undefined) : current.subscriptionExpiry);
+
+  const expiryMs = resolvedExpiry
+    ? (resolvedExpiry.includes('T') ? new Date(resolvedExpiry).getTime() : new Date(resolvedExpiry + 'T23:59:59').getTime())
+    : Infinity;
+
+  const resolvedHoursStart = options.allowedHoursStart !== undefined
+    ? (options.allowedHoursStart.trim() || undefined)
+    : current.allowedHoursStart;
+  const resolvedHoursEnd = options.allowedHoursEnd !== undefined
+    ? (options.allowedHoursEnd.trim() || undefined)
+    : current.allowedHoursEnd;
+  const resolvedTempSuspendedUntil = options.tempSuspendedUntil !== undefined
+    ? (options.tempSuspendedUntil.trim() || undefined)
+    : current.tempSuspendedUntil;
+
+  const updated: UserTenant = stampUpdated({
     ...current,
     ...options,
-    subscriptionExpiry: options.isPermanent ? undefined : (options.subscriptionExpiry !== undefined ? options.subscriptionExpiry : current.subscriptionExpiry),
-    subscriptionStatus: options.subscriptionStatus || (options.isPermanent || !options.subscriptionExpiry || new Date(options.subscriptionExpiry).getTime() >= Date.now() ? 'active' : 'expired'),
-    allowedHoursStart: options.allowedHoursStart !== undefined ? options.allowedHoursStart : current.allowedHoursStart,
-    allowedHoursEnd: options.allowedHoursEnd !== undefined ? options.allowedHoursEnd : current.allowedHoursEnd,
-    tempSuspendedUntil: options.tempSuspendedUntil !== undefined ? options.tempSuspendedUntil : current.tempSuspendedUntil,
+    subscriptionExpiry: resolvedExpiry,
+    subscriptionStatus: options.subscriptionStatus || (options.isPermanent || !resolvedExpiry || expiryMs >= Date.now() ? 'active' : 'expired'),
+    allowedHoursStart: resolvedHoursStart,
+    allowedHoursEnd: resolvedHoursEnd,
+    tempSuspendedUntil: resolvedTempSuspendedUntil,
     isActive: options.isActive !== undefined ? options.isActive : current.isActive
-  };
+  });
 
-  // If this was a guest pass and was extended/made permanent, unflag guestPass if permanent
+  // Keep 24h guest pass expiration synchronized when extended, or clear when set to permanent
   if (options.isPermanent) {
     updated.isGuestPass = false;
     updated.guestExpiresAt = undefined;
     updated.guestUpgradeRequested = false;
+  } else if (updated.isGuestPass && resolvedExpiry) {
+    updated.guestExpiresAt = resolvedExpiry.includes('T')
+      ? resolvedExpiry
+      : new Date(`${resolvedExpiry}T23:59:59`).toISOString();
   }
 
   tenants[idx] = updated;
@@ -926,7 +1514,6 @@ export function adminUpdateTenantAccessTime(
   }
 
   logAccess('merchant', updated.id, updated.companyName, updated.email, `Super Admin updated access time limits: Expiry=${updated.subscriptionExpiry || 'Permanent'}, Hours=${updated.allowedHoursStart || '00:00'}-${updated.allowedHoursEnd || '23:59'}`);
-  triggerServerSync();
 
   return updated;
 }
@@ -940,32 +1527,34 @@ export function adminExtendTenantSubscription(
   if (!tenant) return null;
 
   const now = Date.now();
+  const currentExpStr = tenant.isGuestPass ? (tenant.guestExpiresAt || tenant.subscriptionExpiry) : tenant.subscriptionExpiry;
+  const currentExpMs = currentExpStr
+    ? (currentExpStr.includes('T') ? new Date(currentExpStr).getTime() : new Date(currentExpStr + 'T23:59:59').getTime())
+    : 0;
   // Calculate base from current expiry if still in future, or from now
-  const baseTime = (tenant.subscriptionExpiry && new Date(tenant.subscriptionExpiry).getTime() > now)
-    ? new Date(tenant.subscriptionExpiry).getTime()
-    : now;
+  const baseTime = currentExpMs > now ? currentExpMs : now;
 
   let newExpiry: string | undefined = undefined;
   let isPermanent = false;
 
   switch (extension) {
     case '24h':
-      newExpiry = new Date(baseTime + 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      newExpiry = new Date(baseTime + 24 * 60 * 60 * 1000).toISOString();
       break;
     case '7d':
-      newExpiry = new Date(baseTime + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      newExpiry = new Date(baseTime + 7 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
       break;
     case '30d':
-      newExpiry = new Date(baseTime + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      newExpiry = new Date(baseTime + 30 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
       break;
     case '90d':
-      newExpiry = new Date(baseTime + 90 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      newExpiry = new Date(baseTime + 90 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
       break;
     case '180d':
-      newExpiry = new Date(baseTime + 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      newExpiry = new Date(baseTime + 180 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
       break;
     case '365d':
-      newExpiry = new Date(baseTime + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      newExpiry = new Date(baseTime + 365 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
       break;
     case 'permanent':
       isPermanent = true;
@@ -1038,11 +1627,13 @@ function saveTenantData<T extends { id: string; tenantId: string }>(
 ): void {
   const all = getStorageArray<T>(key);
   if (isNew) {
-    all.push(item);
+    all.push(stampUpdated(item));
   } else {
     const idx = all.findIndex(i => i.id === item.id && i.tenantId === tenantId);
     if (idx !== -1) {
-      all[idx] = item;
+      all[idx] = stampUpdated(item, all[idx]);
+    } else {
+      all.push(stampUpdated(item));
     }
   }
   setStorageArray(key, all);
@@ -1054,6 +1645,8 @@ function deleteTenantData<T extends { id: string; tenantId: string }>(
   itemId: string
 ): void {
   const all = getStorageArray<T>(key);
+  const removed = all.filter(i => i.id === itemId && i.tenantId === tenantId).map(i => i.id);
+  if (removed.length > 0) recordTombstones(key, removed);
   const filtered = all.filter(i => !(i.id === itemId && i.tenantId === tenantId));
   setStorageArray(key, filtered);
 }
@@ -1137,9 +1730,10 @@ export function toggleCustomerBlock(tenantId: string, customerId: string): boole
   const customers = getCustomers(tenantId);
   const found = customers.find(c => c.id === customerId);
   if (found) {
-    found.isBlocked = found.isBlocked === true ? false : true;
-    editCustomer(tenantId, found);
-    return found.isBlocked;
+    const updated = { ...found, isBlocked: found.isBlocked === true ? false : true };
+    editCustomer(tenantId, updated);
+    pushServerSync().catch(() => {});
+    return updated.isBlocked;
   }
   return false;
 }
@@ -1156,8 +1750,7 @@ export function toggleCustomerApproval(tenantId: string, customerId: string): bo
 }
 
 export function getCustomersGlobal(): Customer[] {
-  const data = localStorage.getItem(KEYS.CUSTOMERS);
-  return data ? JSON.parse(data) : [];
+  return getStorageArray<Customer>(KEYS.CUSTOMERS);
 }
 
 export function customerLoginLookup(identifier: string): { customer: Customer; tenant: UserTenant }[] {
@@ -1293,7 +1886,8 @@ export function getInvoices(tenantId: string): Invoice[] {
 export function addInvoice(
   tenantId: string, 
   data: Omit<Invoice, 'id' | 'tenantId' | 'createdAt' | 'invoiceNumber'> & { invoiceNumber?: string },
-  existingSaleId?: string
+  existingSaleId?: string,
+  skipAutoSale = false
 ): Invoice {
   const nextId = getNextInvoiceId(tenantId);
   const newItem: Invoice = {
@@ -1315,59 +1909,35 @@ export function addInvoice(
       found.description = `Settlement for Invoice #${newItem.invoiceNumber}`;
       editSale(tenantId, found);
     }
-  } else if (newItem.status === 'paid') {
-    // Only record standard paid sale logs if no pre-existing sale is being converted
-    recordSaleFromInvoice(tenantId, newItem);
+  } else if (!skipAutoSale) {
+    // Sync all saved invoices (Paid, Partial, Unpaid/Credit, or Normal) to Sales & Dashboard metrics
+    syncSaleForInvoice(tenantId, newItem);
   }
   
-  // Dedust stock from products
+  // Deduct stock from products
   deductStockForInvoice(tenantId, newItem);
 
   return newItem;
 }
 
 export function editInvoice(tenantId: string, updatedInvoice: Invoice): void {
-  const oldInvoice = getInvoices(tenantId).find(inv => inv.id === updatedInvoice.id);
-  
   // Save new invoice details
   saveTenantData(KEYS.INVOICES, tenantId, updatedInvoice, false);
-  logTenantAction(tenantId, `Updated Invoice #${updatedInvoice.invoiceNumber} details`);
+  logTenantAction(tenantId, `Updated Invoice #${updatedInvoice.invoiceNumber} details (${updatedInvoice.status.toUpperCase()})`);
 
-  // If transition to paid happened, record a corresponding sale
-  if (updatedInvoice.status === 'paid' && (!oldInvoice || oldInvoice.status !== 'paid')) {
-    recordSaleFromInvoice(tenantId, updatedInvoice);
-  }
-  // If transitioned from paid back to unpaid, delete the matching sale
-  else if (updatedInvoice.status !== 'paid' && oldInvoice && oldInvoice.status === 'paid') {
-    const sales = getSales(tenantId);
-    const matchingSale = sales.find(s => s.invoiceId === updatedInvoice.id);
-    if (matchingSale) {
-      deleteSale(tenantId, matchingSale.id);
-    }
-  }
-  // If it was already paid and remains paid, but details (total, payment method, name) changed, update the sale details
-  else if (updatedInvoice.status === 'paid' && oldInvoice && oldInvoice.status === 'paid') {
-    const sales = getSales(tenantId);
-    const matchingSale = sales.find(s => s.invoiceId === updatedInvoice.id);
-    if (matchingSale) {
-      matchingSale.amount = updatedInvoice.total;
-      matchingSale.customerName = updatedInvoice.customerName;
-      matchingSale.paymentMethod = updatedInvoice.paymentMethod || 'bank';
-      matchingSale.description = `Settlement for Invoice #${updatedInvoice.invoiceNumber}`;
-      editSale(tenantId, matchingSale);
-    }
-  }
-  
-  // Re-adjust stock if quantities/items changed is outside basic scope, we can update simple stocks safely
+  // Keep linked Sale record synchronized with updated amount, payment status, and items
+  syncSaleForInvoice(tenantId, updatedInvoice);
 }
 
 export function deleteInvoice(tenantId: string, id: string): void {
-  // First, find and delete any linked sale so that revenue calculation stays accurate
+  // First, find and delete any linked sales so that revenue calculation stays accurate
   const sales = getSales(tenantId);
-  const linkedSale = sales.find(s => s.invoiceId === id);
-  if (linkedSale) {
-    deleteSale(tenantId, linkedSale.id);
-  }
+  const linkedSales = sales.filter(s => s.invoiceId === id);
+  linkedSales.forEach(linkedSale => {
+    deleteTenantData(KEYS.SALES, tenantId, linkedSale.id);
+    logTenantAction(tenantId, `Deleted linked sale transaction [${linkedSale.id}] for Invoice [${id}]`);
+  });
+
   // Get invoice number for descriptive logging
   const invoices = getInvoices(tenantId);
   const found = invoices.find(inv => inv.id === id);
@@ -1377,20 +1947,109 @@ export function deleteInvoice(tenantId: string, id: string): void {
   logTenantAction(tenantId, `Deleted Invoice record ID [#${invoiceNum}]`);
 }
 
-function recordSaleFromInvoice(tenantId: string, inv: Invoice) {
-  // Check if a sale for this invoice already exists to avoid duplication
+export function isLegacySeedInvoice(inv: Invoice): boolean {
+  return (
+    (inv.id === 'INV-2026-0001' && inv.notes === 'Please quote Invoice INV-2026-0001 in bank telegraphic transfers.') ||
+    (inv.id === 'INV-2026-0002' && inv.notes === 'Deliver chairs to secondary receiving loading dock.')
+  );
+}
+
+function buildSaleFieldsFromInvoice(inv: Invoice) {
+  const isPaid = inv.status === 'paid';
+  const isNormal = inv.status === 'normal';
+  const totalAmt = Number(inv.total) || 0;
+  const paidAmt = inv.amountPaid !== undefined ? Math.max(0, Number(inv.amountPaid) || 0) : (isPaid ? totalAmt : 0);
+  const dueAmt = isNormal
+    ? 0
+    : (inv.balanceDue !== undefined ? Math.max(0, Number(inv.balanceDue) || 0) : (isPaid ? 0 : Math.max(0, totalAmt - paidAmt)));
+  const isCreditSale = !isPaid && !isNormal && dueAmt > 0;
+
+  let resolvedMethod: 'cash' | 'card' | 'bank' | 'credit' | 'other' = 'credit';
+  if (isPaid) {
+    resolvedMethod = inv.paymentMethod || 'bank';
+  } else if (paidAmt > 0) {
+    resolvedMethod = inv.paymentMethod || 'cash';
+  } else if (isNormal) {
+    resolvedMethod = inv.paymentMethod || 'cash';
+  }
+
+  let resolvedCategory = 'Credit Invoice';
+  let resolvedDesc = `Credit / Unpaid Invoice #${inv.invoiceNumber}`;
+  if (isPaid) {
+    resolvedCategory = 'Invoice Payment';
+    resolvedDesc = `Settlement for Invoice #${inv.invoiceNumber}`;
+  } else if (isNormal) {
+    resolvedCategory = 'Invoice Sale';
+    resolvedDesc = `Invoice #${inv.invoiceNumber}`;
+  } else if (paidAmt > 0 && dueAmt > 0) {
+    resolvedCategory = 'Invoice (Partial)';
+    resolvedDesc = `Partial Payment (${paidAmt.toFixed(2)} paid / ${dueAmt.toFixed(2)} due) - Invoice #${inv.invoiceNumber}`;
+  }
+
+  return {
+    totalAmt,
+    isCreditSale,
+    resolvedMethod,
+    resolvedCategory,
+    resolvedDesc,
+  };
+}
+
+function syncSaleForInvoice(tenantId: string, inv: Invoice): void {
   const sales = getSales(tenantId);
-  if (sales.some(s => s.invoiceId === inv.id)) return;
-  
-  addSale(tenantId, {
+  const existingSale = sales.find(s => s.invoiceId === inv.id);
+  const {
+    totalAmt,
+    isCreditSale,
+    resolvedMethod,
+    resolvedCategory,
+    resolvedDesc,
+  } = buildSaleFieldsFromInvoice(inv);
+
+  if (existingSale) {
+    const updatedSale: Sale = {
+      ...existingSale,
+      customerId: inv.customerId,
+      customerName: inv.customerName,
+      date: inv.date,
+      amount: totalAmt,
+      subtotal: inv.subtotal,
+      taxRate: inv.taxRate,
+      taxAmount: inv.taxAmount,
+      discount: inv.discount,
+      category: resolvedCategory,
+      description: resolvedDesc,
+      paymentMethod: resolvedMethod,
+      items: inv.items,
+      receiptNumber: inv.invoiceNumber,
+      isCredit: isCreditSale,
+    };
+    saveTenantData(KEYS.SALES, tenantId, updatedSale, false);
+    return;
+  }
+
+  const newSale: Sale = {
+    id: 'sale-' + Math.random().toString(36).substring(2, 9),
+    tenantId,
     invoiceId: inv.id,
+    customerId: inv.customerId,
     customerName: inv.customerName,
     date: inv.date,
-    amount: inv.total,
-    category: 'Invoice Payment',
-    description: `Settlement for Invoice #${inv.invoiceNumber}`,
-    paymentMethod: inv.paymentMethod || 'bank',
-  });
+    amount: totalAmt,
+    subtotal: inv.subtotal,
+    taxRate: inv.taxRate,
+    taxAmount: inv.taxAmount,
+    discount: inv.discount,
+    category: resolvedCategory,
+    description: resolvedDesc,
+    paymentMethod: resolvedMethod,
+    items: inv.items,
+    receiptNumber: inv.invoiceNumber,
+    isCredit: isCreditSale,
+    createdAt: new Date().toISOString(),
+  };
+  saveTenantData(KEYS.SALES, tenantId, newSale, true);
+  logTenantAction(tenantId, `Synced Invoice #${inv.invoiceNumber} to Sales ledger (Amount: ${totalAmt})`);
 }
 
 function deductStockForInvoice(tenantId: string, inv: Invoice) {
@@ -1407,22 +2066,77 @@ function deductStockForInvoice(tenantId: string, inv: Invoice) {
 // Calculate Combined Dashboard Statistics
 export function getDashboardStats(tenantId: string): DashboardStats {
   const sales = getSales(tenantId);
+  const invoices = getInvoices(tenantId);
   const expenses = getExpenses(tenantId);
   const customers = getCustomers(tenantId);
   const products = getProducts(tenantId);
+  const customerPayments = getCustomerPayments(tenantId);
 
-  const totalSales = sales.reduce((sum, s) => sum + s.amount, 0);
-  const totalExpenses = expenses.reduce((sum, e) => sum + e.amount, 0);
+  const linkedInvoiceIds = new Set(sales.map(s => s.invoiceId).filter(Boolean) as string[]);
+  const unlinkedInvoices = invoices.filter(
+    inv => !linkedInvoiceIds.has(inv.id) && !isLegacySeedInvoice(inv)
+  );
+
+  const salesFromRecords = sales.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+  const salesFromUnlinkedInvoices = unlinkedInvoices.reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
+  const totalSales = salesFromRecords + salesFromUnlinkedInvoices;
+
+  const totalExpenses = expenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
   const profit = totalSales - totalExpenses;
   const customerCount = customers.length;
   const lowStockCount = products.filter(p => p.stock <= p.minStockAlert).length;
+
+  // Compute Invoiced, Collected Cash/Bank, and Pending Receivables without double counting
+  const totalInvoiced = invoices.reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
+  let collectedFromInvoices = 0;
+  let dueFromInvoices = 0;
+  let unpaidInvoiceCount = 0;
+
+  invoices.forEach(inv => {
+    const total = Number(inv.total) || 0;
+    if (inv.status === 'paid' || inv.status === 'normal') {
+      collectedFromInvoices += total;
+    } else {
+      const paidVal = inv.amountPaid !== undefined ? Math.min(total, Math.max(0, Number(inv.amountPaid) || 0)) : 0;
+      const dueVal = inv.balanceDue !== undefined ? Math.max(0, Number(inv.balanceDue) || 0) : Math.max(0, total - paidVal);
+      collectedFromInvoices += paidVal;
+      dueFromInvoices += dueVal;
+      if (dueVal > 0 || inv.status === 'unpaid' || inv.status === 'overdue') {
+        unpaidInvoiceCount += 1;
+      }
+    }
+  });
+
+  // Standalone sales not tied to an invoice record
+  const invoiceIdsSet = new Set(invoices.map(i => i.id));
+  let collectedFromStandaloneSales = 0;
+  let dueFromStandaloneSales = 0;
+  sales.forEach(s => {
+    if (s.invoiceId && invoiceIdsSet.has(s.invoiceId)) return;
+    const amt = Number(s.amount) || 0;
+    if (s.paymentMethod === 'credit' || s.isCredit) {
+      dueFromStandaloneSales += amt;
+    } else {
+      collectedFromStandaloneSales += amt;
+    }
+  });
+
+  const customerPaymentsSum = customerPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+  const rawReceivables = dueFromInvoices + dueFromStandaloneSales;
+  const pendingReceivables = Math.max(0, rawReceivables - customerPaymentsSum);
+  const collectedSales = collectedFromInvoices + collectedFromStandaloneSales + customerPaymentsSum;
 
   return {
     totalSales,
     totalExpenses,
     profit,
     customerCount,
-    lowStockCount
+    lowStockCount,
+    collectedSales,
+    pendingReceivables,
+    totalInvoiced,
+    invoiceCount: invoices.length,
+    unpaidInvoiceCount,
   };
 }
 
@@ -1608,10 +2322,15 @@ export function addChatMessage(
 
 export function markChatAsRead(senderEmail: string, receiverEmail: string): void {
   const chats = getSupportChats();
+  const sLower = senderEmail.trim().toLowerCase();
+  const rLower = receiverEmail.trim().toLowerCase();
   let updated = false;
   chats.forEach(msg => {
-    // Mark as read if we received this from the senderEmail
-    if (msg.senderEmail === senderEmail && msg.receiverEmail === receiverEmail && !msg.isRead) {
+    if (
+      msg.senderEmail.trim().toLowerCase() === sLower &&
+      msg.receiverEmail.trim().toLowerCase() === rLower &&
+      !msg.isRead
+    ) {
       msg.isRead = true;
       updated = true;
     }
@@ -1624,7 +2343,11 @@ export function markChatAsRead(senderEmail: string, receiverEmail: string): void
 // Active User Sessions Helpers
 export function getActiveSessions(): ActiveSession[] {
   clearStaleSessions();
-  return getStorageArray<ActiveSession>(KEYS.ACTIVE_SESSIONS);
+  const nowMs = Date.now();
+  return getStorageArray<ActiveSession>(KEYS.ACTIVE_SESSIONS).filter((session) => {
+    const ts = getItemTimestampMs(session);
+    return ts > 0 && nowMs - ts < 300000;
+  });
 }
 
 export function updateActiveSession(
@@ -1634,7 +2357,8 @@ export function updateActiveSession(
   activeModule: string,
   ipAddress?: string,
   userAgent?: string,
-  deviceInfo?: string
+  deviceInfo?: string,
+  immediatePush: boolean = false
 ): void {
   let sessions = getActiveSessions();
   const now = new Date();
@@ -1642,35 +2366,38 @@ export function updateActiveSession(
   // Prune sessions that haven't updated in 5 minutes (300000 ms) to clean database size
   sessions = sessions.filter(session => {
     try {
-      const lastTime = new Date(session.lastActiveTime).getTime();
-      return (now.getTime() - lastTime) < 300000;
+      const lastTime = getItemTimestampMs(session);
+      return lastTime > 0 && (now.getTime() - lastTime) < 300000;
     } catch {
       return false;
     }
   });
 
-  const idx = sessions.findIndex(s => s.userId === userId && s.email === email);
+  const normalizedEmail = (email || '').trim().toLowerCase();
+  const idx = sessions.findIndex(s => s.userId === userId && (s.email || '').trim().toLowerCase() === normalizedEmail);
   
-  const activeIp = ipAddress || '192.168.1.84';
+  const activeIp = ipAddress || 'Web Client';
   const activeUa = userAgent || (typeof window !== 'undefined' ? window.navigator.userAgent : 'Unknown OS');
   
   let detectedDevice = deviceInfo || 'Desktop Browser';
   if (activeUa.includes('Mobi') || activeUa.includes('Android') || activeUa.includes('iPhone')) {
     detectedDevice = 'Mobile App / Phone';
   } else if (activeUa.includes('Mac')) {
-    detectedDevice = 'macOS workstation';
+    detectedDevice = 'macOS Workstation';
   } else if (activeUa.includes('Win')) {
-    detectedDevice = 'Windows 11 Workstation';
+    detectedDevice = 'Windows Workstation';
   } else if (activeUa.includes('Linux')) {
     detectedDevice = 'Linux System';
   }
 
+  const nowIso = now.toISOString();
   const updatedSession: ActiveSession = {
     userId,
     email,
     companyName,
     activeModule: activeModule || 'Dashboard',
-    lastActiveTime: now.toISOString(),
+    lastActiveTime: nowIso,
+    updatedAt: nowIso,
     ipAddress: activeIp,
     userAgent: activeUa,
     deviceInfo: detectedDevice
@@ -1683,21 +2410,43 @@ export function updateActiveSession(
   }
 
   setStorageArray(KEYS.ACTIVE_SESSIONS, sessions);
+  if (immediatePush) {
+    pushServerSync().catch(() => {});
+  }
+}
+
+export function removeActiveSession(userId: string, email: string): void {
+  if (!userId) return;
+  try {
+    const normalizedEmail = (email || '').trim().toLowerCase();
+    const sessions = getStorageArray<ActiveSession>(KEYS.ACTIVE_SESSIONS);
+    const matching = sessions.filter(
+      s => s.userId === userId && (!normalizedEmail || (s.email || '').trim().toLowerCase() === normalizedEmail)
+    );
+    const tombstoneIds = matching.map(s => `${s.userId}-${s.email}`);
+    if (email) tombstoneIds.push(`${userId}-${email}`);
+    recordTombstones(KEYS.ACTIVE_SESSIONS, Array.from(new Set(tombstoneIds)));
+    const filtered = sessions.filter(
+      s => !(s.userId === userId && (!normalizedEmail || (s.email || '').trim().toLowerCase() === normalizedEmail))
+    );
+    setStorageArray(KEYS.ACTIVE_SESSIONS, filtered);
+    pushServerSync().catch(() => {});
+  } catch {}
 }
 
 export function clearStaleSessions(): void {
-  let sessions = getStorageArray<ActiveSession>(KEYS.ACTIVE_SESSIONS);
-  const now = new Date();
+  const sessions = getStorageArray<ActiveSession>(KEYS.ACTIVE_SESSIONS);
+  const nowMs = Date.now();
   const filtered = sessions.filter(session => {
     try {
-      const lastTime = new Date(session.lastActiveTime).getTime();
-      return (now.getTime() - lastTime) < 300000;
+      const lastTime = getItemTimestampMs(session);
+      return lastTime > 0 && (nowMs - lastTime) < 300000;
     } catch {
       return false;
     }
   });
   if (filtered.length !== sessions.length) {
-    setStorageArray(KEYS.ACTIVE_SESSIONS, filtered);
+    safeSetItem(KEYS.ACTIVE_SESSIONS, JSON.stringify(filtered));
   }
 }
 
@@ -1712,17 +2461,17 @@ export function addPurchase(tenantId: string, data: Omit<PurchaseRecord, 'id' | 
   const newId = 'pur-' + Date.now() + Math.random().toString(36).substring(2, 7);
   const nowStr = new Date().toISOString();
   
-  const newItem: PurchaseRecord = {
+  const newItem: PurchaseRecord = stampUpdated({
     ...data,
     id: newId,
     tenantId,
     createdAt: nowStr
-  };
+  });
   
   list.push(newItem);
   setStorageArray(KEYS.PURCHASES, list);
   
-  // High craftsmanship: automatically adjust product inventory stock when merchandise is purchased from supplier
+  // Automatically adjust product inventory stock when merchandise is purchased from supplier
   if (data.sku) {
     const products = getProducts(tenantId);
     const matchedIdx = products.findIndex(p => p.sku === data.sku);
@@ -1732,7 +2481,7 @@ export function addPurchase(tenantId: string, data: Omit<PurchaseRecord, 'id' | 
     }
   }
 
-  triggerServerSync();
+  logTenantAction(tenantId, `Recorded supplier purchase: "${newItem.itemName}" (Qty: ${newItem.quantity}, Cost: ${newItem.totalCost})`);
   return newItem;
 }
 
@@ -1741,10 +2490,11 @@ export function deletePurchase(tenantId: string, id: string): void {
   const index = list.findIndex(item => item.tenantId === tenantId && item.id === id);
   if (index !== -1) {
     const purchase = list[index];
+    recordTombstones(KEYS.PURCHASES, [id]);
     list.splice(index, 1);
     setStorageArray(KEYS.PURCHASES, list);
 
-    // Rollback stock if deleted? Yes! If we cancel/delete a supplier purchase, reduce the product SKU stock accordingly.
+    // Rollback stock when cancelling/deleting a supplier purchase
     if (purchase.sku) {
       const products = getProducts(tenantId);
       const matchedIdx = products.findIndex(p => p.sku === purchase.sku);
@@ -1754,7 +2504,7 @@ export function deletePurchase(tenantId: string, id: string): void {
       }
     }
 
-    triggerServerSync();
+    logTenantAction(tenantId, `Deleted purchase record "${purchase.itemName}" (ID: ${id})`);
   }
 }
 
@@ -1763,7 +2513,7 @@ export function editPurchase(tenantId: string, item: PurchaseRecord): void {
   const idx = list.findIndex(r => r.tenantId === tenantId && r.id === item.id);
   if (idx !== -1) {
     const prev = list[idx];
-    list[idx] = item;
+    list[idx] = stampUpdated(item);
     setStorageArray(KEYS.PURCHASES, list);
 
     // Recalculate stock adjustments
@@ -1771,51 +2521,67 @@ export function editPurchase(tenantId: string, item: PurchaseRecord): void {
       const products = getProducts(tenantId);
       const matchedIdx = products.findIndex(p => p.sku === item.sku);
       if (matchedIdx !== -1) {
-        // Remove previous difference, add new difference
         const difference = item.quantity - prev.quantity;
         products[matchedIdx].stock = Math.max(0, products[matchedIdx].stock + difference);
         editProduct(tenantId, products[matchedIdx]);
       }
     }
 
-    triggerServerSync();
+    logTenantAction(tenantId, `Updated purchase record "${item.itemName}" (Qty: ${item.quantity}, Cost: ${item.totalCost})`);
+  }
+}
+
+export async function resetTenantDataAsync(tenantId: string): Promise<void> {
+  const cleanTenantId = (tenantId || '').trim();
+  if (!cleanTenantId) return;
+
+  // Strictly wipe ONLY records matching cleanTenantId; all other tenants remain untouched
+  const sales = getStorageArray<Sale>(KEYS.SALES).filter(s => !s || s.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.SALES, sales);
+
+  const expenses = getStorageArray<Expense>(KEYS.EXPENSES).filter(e => !e || e.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.EXPENSES, expenses);
+
+  const purchases = getStorageArray<PurchaseRecord>(KEYS.PURCHASES).filter(p => !p || p.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.PURCHASES, purchases);
+
+  const invoices = getStorageArray<Invoice>(KEYS.INVOICES).filter(i => !i || i.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.INVOICES, invoices);
+
+  const customers = getStorageArray<Customer>(KEYS.CUSTOMERS).filter(c => !c || c.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.CUSTOMERS, customers);
+
+  const products = getStorageArray<Product>(KEYS.PRODUCTS).filter(p => !p || p.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.PRODUCTS, products);
+
+  const customerPayments = getStorageArray<CustomerPayment>(KEYS.CUSTOMER_PAYMENTS).filter(p => !p || p.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.CUSTOMER_PAYMENTS, customerPayments);
+
+  const customerReturns = getStorageArray<CustomerReturn>(KEYS.CUSTOMER_RETURNS).filter(r => !r || r.tenantId !== cleanTenantId);
+  setStorageArray(KEYS.CUSTOMER_RETURNS, customerReturns);
+
+  try {
+    const raw = safeGetItem('biz_suite_tenant_resets');
+    const resetMap = raw ? JSON.parse(raw) || {} : {};
+    resetMap[cleanTenantId] = Date.now();
+    safeSetItem('biz_suite_tenant_resets', JSON.stringify(resetMap));
+  } catch {}
+
+  notifyDbUpdate();
+
+  try {
+    await fetch(getApiUrl('/api/tenant-reset'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tenantId: cleanTenantId }),
+    });
+  } catch (err) {
+    console.warn('Background tenant reset sync failed:', err);
   }
 }
 
 export function resetTenantData(tenantId: string): void {
-  // Wipe sales
-  let sales = getStorageArray<Sale>(KEYS.SALES);
-  sales = sales.filter(s => s.tenantId !== tenantId);
-  setStorageArray(KEYS.SALES, sales);
-
-  // Wipe expenses
-  let expenses = getStorageArray<Expense>(KEYS.EXPENSES);
-  expenses = expenses.filter(e => e.tenantId !== tenantId);
-  setStorageArray(KEYS.EXPENSES, expenses);
-
-  // Wipe purchases
-  let purchases = getStorageArray<PurchaseRecord>(KEYS.PURCHASES);
-  purchases = purchases.filter(p => p.tenantId !== tenantId);
-  setStorageArray(KEYS.PURCHASES, purchases);
-
-  // Wipe invoices
-  let invoices = getStorageArray<Invoice>(KEYS.INVOICES);
-  invoices = invoices.filter(i => i.tenantId !== tenantId);
-  setStorageArray(KEYS.INVOICES, invoices);
-
-  // Wipe customers
-  let customers = getStorageArray<Customer>(KEYS.CUSTOMERS);
-  customers = customers.filter(c => c.tenantId !== tenantId);
-  setStorageArray(KEYS.CUSTOMERS, customers);
-
-  // Wipe products
-  let products = getStorageArray<Product>(KEYS.PRODUCTS);
-  products = products.filter(p => p.tenantId !== tenantId);
-  setStorageArray(KEYS.PRODUCTS, products);
-
-  // Optional: Seed a clean, default product for illustration or leave empty. We leave empty so they get a pure reset!
-  
-  triggerServerSync();
+  resetTenantDataAsync(tenantId).catch(() => {});
 }
 
 /**
@@ -1893,16 +2659,17 @@ export function addCustomerPayment(tenantId: string, data: Omit<CustomerPayment,
   const newId = 'pay-' + Date.now() + Math.random().toString(36).substring(2, 7);
   const nowStr = new Date().toISOString();
   
-  const newItem: CustomerPayment = {
+  const newItem: CustomerPayment = stampUpdated({
     ...data,
     id: newId,
     tenantId,
     createdAt: nowStr
-  };
+  });
   
   list.push(newItem);
   setStorageArray(KEYS.CUSTOMER_PAYMENTS || 'biz_suite_customer_payments', list);
-  triggerServerSync();
+  const custNameAdd = getCustomers(tenantId).find(c => c.id === newItem.customerId)?.name || newItem.customerId;
+  logTenantAction(tenantId, `Recorded customer payment of ${newItem.amount} (${newItem.paymentMethod}) from ${custNameAdd}`);
   return newItem;
 }
 
@@ -1910,9 +2677,12 @@ export function deleteCustomerPayment(tenantId: string, id: string): void {
   const list = getStorageArray<CustomerPayment>(KEYS.CUSTOMER_PAYMENTS || 'biz_suite_customer_payments');
   const idx = list.findIndex(item => item.tenantId === tenantId && item.id === id);
   if (idx !== -1) {
+    const payment = list[idx];
+    recordTombstones(KEYS.CUSTOMER_PAYMENTS, [id]);
     list.splice(idx, 1);
     setStorageArray(KEYS.CUSTOMER_PAYMENTS || 'biz_suite_customer_payments', list);
-    triggerServerSync();
+    const custNameDel = getCustomers(tenantId).find(c => c.id === payment.customerId)?.name || payment.customerId;
+    logTenantAction(tenantId, `Deleted customer payment record (${payment.amount}) for ${custNameDel}`);
   }
 }
 
@@ -1933,17 +2703,17 @@ export function addCustomerReturn(tenantId: string, data: Omit<CustomerReturn, '
   const newId = 'ret-' + Date.now() + Math.random().toString(36).substring(2, 7);
   const nowStr = new Date().toISOString();
   
-  const newItem: CustomerReturn = {
+  const newItem: CustomerReturn = stampUpdated({
     ...data,
     id: newId,
     tenantId,
     createdAt: nowStr
-  };
+  });
   
   list.push(newItem);
   setStorageArray(KEYS.CUSTOMER_RETURNS || 'biz_suite_customer_returns', list);
   
-  // Dynamic feature: automatically adjust stock upward when items are returned
+  // Automatically adjust stock upward when items are returned
   data.items.forEach(returnItem => {
     if (returnItem.productId) {
       const products = getProducts(tenantId);
@@ -1955,7 +2725,8 @@ export function addCustomerReturn(tenantId: string, data: Omit<CustomerReturn, '
     }
   });
 
-  triggerServerSync();
+  const retCustAdd = getCustomers(tenantId).find(c => c.id === newItem.customerId)?.name || newItem.customerId;
+  logTenantAction(tenantId, `Recorded customer return of ${newItem.totalAmount} from ${retCustAdd}`);
   return newItem;
 }
 
@@ -1964,6 +2735,7 @@ export function deleteCustomerReturn(tenantId: string, id: string): void {
   const idx = list.findIndex(item => item.tenantId === tenantId && item.id === id);
   if (idx !== -1) {
     const returnRecord = list[idx];
+    recordTombstones(KEYS.CUSTOMER_RETURNS, [id]);
     list.splice(idx, 1);
     setStorageArray(KEYS.CUSTOMER_RETURNS || 'biz_suite_customer_returns', list);
 
@@ -1979,7 +2751,8 @@ export function deleteCustomerReturn(tenantId: string, id: string): void {
       }
     });
 
-    triggerServerSync();
+    const retCustDel = getCustomers(tenantId).find(c => c.id === returnRecord.customerId)?.name || returnRecord.customerId;
+    logTenantAction(tenantId, `Deleted customer return record (${returnRecord.totalAmount}) for ${retCustDel}`);
   }
 }
 

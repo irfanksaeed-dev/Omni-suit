@@ -2,10 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { UserTenant, Invoice, Customer, Product, InvoiceItem } from '../types';
 import { translations, currencySymbols } from '../translations';
 import { getInvoices, getCustomers, getProducts, addInvoice, editInvoice, deleteInvoice, getNextInvoiceId, getSales } from '../db';
-import { Plus, Trash2, Calendar, FileText, Printer, CheckCircle, Clock, Filter, AlertCircle, ShoppingCart, Download, Mail, MessageSquare, X, Edit } from 'lucide-react';
+import { Plus, Trash2, Calendar, FileText, Printer, CheckCircle, Clock, Filter, AlertCircle, ShoppingCart, Download, Mail, MessageSquare, X, Edit, Eye, Send, Loader2, Check } from 'lucide-react';
 import { motion } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
-import { jsPDF } from 'jspdf';
+import FullScreenPdfPreview from './FullScreenPdfPreview';
+import { buildInvoicePdfDoc, createPdfPreviewPayload, PdfPreviewPayload, saveOrPreviewPdf, uploadTempPdf, warmLogoCache } from '../utils/pdfExport';
 import { cleanPhoneForWhatsApp, getDefaultPhoneCode } from '../utils/phone';
 import { getBaseAppUrl, copyTextToClipboard, openExternalLink } from '../utils/links';
 
@@ -16,6 +17,13 @@ const bilingualTerms = {
     ur: 'ٹیکس انوائس',
     bn: 'ট্যাক্স চালান (চালানপত্র)',
     hi: 'टैक्स इनवॉइस'
+  },
+  invoiceTitleNoTax: {
+    en: 'INVOICE',
+    ar: 'فاتورة',
+    ur: 'انوائس',
+    bn: 'চালানপত্র',
+    hi: 'इनवॉइस'
   },
   invoiceNumber: {
     en: 'Invoice Number',
@@ -87,6 +95,13 @@ const bilingualTerms = {
     bn: 'উপ-মোট (ভ্যাট ছাড়া)',
     hi: 'उप-योग (बिना टैक्स)'
   },
+  subtotalNoTax: {
+    en: 'Subtotal',
+    ar: 'المجموع الفرعي',
+    ur: 'ذیلی کل',
+    bn: 'উপ-মোট',
+    hi: 'उप-योग'
+  },
   tax: {
     en: 'VAT (Tax Amount)',
     ar: 'ضريبة القيمة المضافة',
@@ -107,6 +122,13 @@ const bilingualTerms = {
     ur: 'قابل ادائیگی رقم (ٹیکس سمیت)',
     bn: 'সর্বমোট প্রদেয়',
     hi: 'कुल देय राशि (टैक्स सहित)'
+  },
+  totalPayableNoTax: {
+    en: 'Total Payable',
+    ar: 'إجمالي المبلغ المستحق',
+    ur: 'قابل ادائیگی رقم',
+    bn: 'সর্বমোট প্রদেয়',
+    hi: 'कुल देय राशि'
   },
   amountPaid: {
     en: 'Amount Paid',
@@ -229,9 +251,9 @@ interface InvoicesModuleProps {
 }
 
 export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleProps) {
-  const t = translations[user.language];
-  const symbol = currencySymbols[user.currency];
-  const isSandboxed = window.self !== window.top;
+  const t = translations[user.language] || translations.en;
+  const symbol = currencySymbols[user.currency] || '$';
+  const isSandboxed = typeof window !== 'undefined' && window.self !== window.top;
   const isMobileDevice = typeof navigator !== 'undefined' && /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 
   const [invoices, setInvoices] = useState<Invoice[]>(() => getInvoices(user.id));
@@ -241,7 +263,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
 
   // Filters
   const [searchInvoiceNum, setSearchInvoiceNum] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'paid' | 'unpaid' | 'overdue'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'paid' | 'unpaid' | 'overdue' | 'normal'>('all');
 
   // Active Printable Invoice Detail modal
   const [activeInvoice, setActiveInvoice] = useState<Invoice | null>(null);
@@ -249,6 +271,10 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
   const [manualWhatsApp, setManualWhatsApp] = useState('');
   const [viewMode, setViewMode] = useState<'sheet' | 'pdf'>('sheet');
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
+  const [fullScreenPdfState, setFullScreenPdfState] = useState<{
+    invoice: Invoice;
+    payload: PdfPreviewPayload;
+  } | null>(null);
 
   useEffect(() => {
     if (activeInvoice) {
@@ -273,20 +299,35 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
   const [notes, setNotes] = useState(user.invoiceNotes || '');
   const [discountInput, setDiscountInput] = useState('0');
   const [isPaidOnCreation, setIsPaidOnCreation] = useState(false);
-  const [paymentStatusOption, setPaymentStatusOption] = useState<'paid' | 'unpaid' | 'partial'>('unpaid');
+  const [paymentStatusOption, setPaymentStatusOption] = useState<'paid' | 'unpaid' | 'partial' | 'overdue' | 'normal'>('unpaid');
   const [customAmountPaidInput, setCustomAmountPaidInput] = useState('0');
-  const [includeTax, setIncludeTax] = useState(true);
+  const [includeTax, setIncludeTax] = useState((user.taxRate ?? 5) > 0);
+  const [taxRateInput, setTaxRateInput] = useState(() => String(user.taxRate ?? 5));
   const [saveToRecord, setSaveToRecord] = useState(true);
-  const [paymentMethod, setPaymentMethod] = useState<'bank' | 'cash'>('bank');
+  const [paymentMethod, setPaymentMethod] = useState<'bank' | 'cash' | 'card' | 'credit' | 'other'>('bank');
+  const [autoSendWhatsApp, setAutoSendWhatsApp] = useState(false);
+  const [autoSendPhoneInput, setAutoSendPhoneInput] = useState('');
+  const [autoSendConfirmState, setAutoSendConfirmState] = useState<{
+    invoice: Invoice;
+    phone: string;
+    payload: PdfPreviewPayload;
+    uploadedPdfUrl: string | null;
+    isPreparingPdf: boolean;
+    errorMsg?: string;
+  } | null>(null);
 
   // Sizing & Language settings for active printing/display
   const [printSize, setPrintSize] = useState<'a4' | '80mm' | '58mm'>('a4');
   const [previewScale, setPreviewScale] = useState<'auto' | '100' | '85' | '75'>('auto');
-  const [printLanguage, setPrintLanguage] = useState<'en' | 'ar' | 'ur' | 'bn' | 'hi' | 'bilingual'>('bilingual');
+  const [printLanguage, setPrintLanguage] = useState<'en' | 'ar' | 'ur' | 'bn' | 'hi' | 'bilingual'>(user.language || 'en');
   const [showLogoOnInvoice, setShowLogoOnInvoice] = useState(true);
   const [qrCodeBase64, setQrCodeBase64] = useState<string | null>(null);
   const [showPrintGuideModal, setShowPrintGuideModal] = useState(false);
   const [showSandboxNotice, setShowSandboxNotice] = useState(false);
+
+  useEffect(() => {
+    setPrintLanguage(user.language || 'en');
+  }, [user.language]);
 
   useEffect(() => {
     if (activeInvoice) {
@@ -337,321 +378,178 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
   // PDF Generator Engine
   const generateInvoicePDF = (inv: Invoice, returnUrl = false): string | null | void => {
     try {
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'a4',
-      });
-
-      // Simple theme styles
-      const primaryColor = [79, 70, 229]; // Indigo: #4f46e5
-      const darkNeutral = [30, 41, 59];  // Slate 800: #1e293b
-      const lightNeutral = [241, 245, 249]; // Slate 100: #f1f5f9
-      const grayText = [100, 116, 139];   // Slate 500: #64748b
-
-      // Horizontal divider line
-      const drawDivider = (y: number) => {
-        doc.setDrawColor(226, 232, 240); // slate-200
-        doc.setLineWidth(0.3);
-        doc.line(15, y, 195, y);
-      };
-
-      // Top band branding strip
-      doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.rect(0, 0, 210, 10, 'F');
-
-      // Company header based on Logo preference
-      const hasLogo = showLogoOnInvoice && user.logoUrl;
-      if (hasLogo && user.logoUrl) {
-        try {
-          doc.addImage(user.logoUrl, 'PNG', 15, 12, 35, 15, undefined, 'FAST');
-        } catch (e) {
-          console.error("Failed to add company logo to PDF:", e);
-        }
-        
-        // Print company text to the right of the logo, or below it
-        doc.setFont('Helvetica', 'bold');
-        doc.setFontSize(12);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text((user.companyName || 'Business Name').toUpperCase(), 55, 17);
-        
-        doc.setFont('Helvetica', 'normal');
-        doc.setFontSize(8.5);
-        doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-        const addressLine = `${user.address || 'Company Administrative Address'}`;
-        const contactLine = `Phone: ${user.phone || 'Phone Contact'} | Email: ${user.email || ''}`;
-        doc.text(addressLine, 55, 23);
-        doc.text(contactLine, 55, 28);
-        if (user.taxNumber) {
-          doc.setFont('Helvetica', 'bold');
-          doc.setFontSize(8.5);
-          doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-          doc.text(`TRN / Tax Ref: ${user.taxNumber}`, 55, 33);
-        }
-      } else {
-        // Company Name header & Meta details (without logo)
-        doc.setFont('Helvetica', 'bold');
-        doc.setFontSize(20);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text((user.companyName || 'Business Name').toUpperCase(), 15, 22);
-
-        doc.setFont('Helvetica', 'normal');
-        doc.setFontSize(9);
-        doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-        const addressLine = `${user.address || 'Company Administrative Address'}`;
-        const contactLine = `Phone: ${user.phone || 'Phone Contact'} | Email: ${user.email || ''}`;
-        doc.text(addressLine, 15, 28);
-        doc.text(contactLine, 15, 33);
-        if (user.taxNumber) {
-          doc.setFont('Helvetica', 'bold');
-          doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-          doc.text(`TRN / Tax Ref: ${user.taxNumber}`, 15, 38);
-        }
-      }
-
-      // Draw QR Code if we have it preloaded
-      if (qrCodeBase64) {
-        try {
-          doc.addImage(qrCodeBase64, 'PNG', 115, 12, 28, 28, undefined, 'FAST');
-        } catch (e) {
-          console.error("Failed to add ZATCA QR to PDF:", e);
-        }
-      }
-
-      // Invoice Header Info Right Column
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(16);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('INVOICE', 195, 20, { align: 'right' });
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(8.5);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text(`Invoice No: ${inv.invoiceNumber}`, 195, 26, { align: 'right' });
-      doc.text(`Date: ${inv.date}`, 195, 31, { align: 'right' });
-      if (inv.dueDate) {
-        doc.text(`Due Date: ${inv.dueDate}`, 195, 36, { align: 'right' });
-      }
-
-      drawDivider(48);
-
-      // Billed To & Status
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('BILLED TO', 15, 56);
-
       const custMeta = customers.find(c => c.id === inv.customerId);
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(12);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text(inv.customerName, 15, 62);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      if (custMeta) {
-        let yOffset = 67;
-        if (custMeta.phone) { doc.text(`Phone: ${custMeta.phone}`, 15, yOffset); yOffset += 5; }
-        if (custMeta.email) { doc.text(`Email: ${custMeta.email}`, 15, yOffset); yOffset += 5; }
-        if (custMeta.address) { doc.text(`Address: ${custMeta.address}`, 15, yOffset); yOffset += 5; }
-      } else if (inv.customerId === 'walk-in') {
-        doc.text('Counter Walk-In Customer', 15, 67);
-      } else if (inv.customerId === 'manual') {
-        doc.text('Manual / Temporary Customer', 15, 67);
-      } else {
-        doc.text('Anonymous Client / Deleted Profile', 15, 67);
-      }
-
-      // Status indicator on the right side
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('STATUS', 150, 56);
-      
-      doc.setFontSize(11);
-      const amtPaid = inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0);
-      const balDue = inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total);
-
-      if (inv.status === 'paid') {
-        doc.setTextColor(16, 185, 129); // Green 500
-        doc.text('PAID IN FULL', 150, 62);
-        if (inv.paymentMethod) {
-          doc.setFont('Helvetica', 'normal');
-          doc.setFontSize(8);
-          doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-          doc.text(`Via: ${inv.paymentMethod.toUpperCase()}`, 150, 67);
-        }
-      } else if (amtPaid > 0) {
-        doc.setTextColor(245, 158, 11); // Amber / Orange 500
-        doc.text('PARTIALLY PAID', 150, 62);
-        doc.setFont('Helvetica', 'normal');
-        doc.setFontSize(8);
-        doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-        doc.text(`Unpaid: ${symbol}${balDue.toFixed(2)}`, 150, 67);
-      } else if (inv.status === 'overdue') {
-        doc.setTextColor(239, 68, 68); // Red 500
-        doc.text('OVERDUE', 150, 62);
-      } else {
-        doc.setTextColor(239, 68, 68); // Red 500
-        doc.text('UNPAID', 150, 62);
-      }
-
-      // Table draw setup
-      let currentY = 88;
-      doc.setFillColor(lightNeutral[0], lightNeutral[1], lightNeutral[2]);
-      doc.rect(15, currentY, 180, 8, 'F');
-      
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(9);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('Description / Particulars', 18, currentY + 5.5);
-      doc.text('Qty', 115, currentY + 5.5, { align: 'right' });
-      doc.text('Unit Price', 150, currentY + 5.5, { align: 'right' });
-      doc.text('Total Amount', 192, currentY + 5.5, { align: 'right' });
-
-      currentY += 8;
-
-      // Draw rows
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      
-      inv.items.forEach((item, index) => {
-        // Simple alternate rows decoration
-        if (index % 2 === 1) {
-          doc.setFillColor(248, 250, 252); // slate-50
-          doc.rect(15, currentY, 180, 8, 'F');
-        }
-        
-        doc.setFont('Helvetica', 'bold');
-        doc.text(item.productName, 18, currentY + 5.5);
-        doc.setFont('Helvetica', 'normal');
-        doc.text(item.quantity.toString(), 115, currentY + 5.5, { align: 'right' });
-        doc.text(`${symbol} ${item.price.toFixed(2)}`, 150, currentY + 5.5, { align: 'right' });
-        doc.setFont('Helvetica', 'bold');
-        doc.text(`${symbol} ${item.total.toFixed(2)}`, 192, currentY + 5.5, { align: 'right' });
-
-        currentY += 8;
+      const doc = buildInvoicePdfDoc({
+        invoice: inv,
+        tenant: user,
+        customer: custMeta,
+        qrCodeBase64,
+        showLogo: showLogoOnInvoice,
+        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE' : 'INVOICE',
+        footerLeft: 'Page 1 | Invoice generated via modern system console.',
+        footerRight: 'Thank you for your business! We appreciate your trust.',
       });
 
-      drawDivider(currentY + 2);
-      currentY += 8;
-
-      // Summary section alignment
-      const summaryLabelX = 140;
-      const summaryValueX = 192;
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-
-      // Subtotal
-      doc.text('Subtotal:', summaryLabelX, currentY);
-      doc.text(`${symbol} ${inv.subtotal.toFixed(2)}`, summaryValueX, currentY, { align: 'right' });
-      currentY += 5;
-
-      // Tax
-      doc.text(`Tax (${inv.taxRate}%):`, summaryLabelX, currentY);
-      doc.text(`+ ${symbol} ${inv.taxAmount.toFixed(2)}`, summaryValueX, currentY, { align: 'right' });
-      currentY += 5;
-
-      // Discount if any
-      if (inv.discount > 0) {
-        doc.setTextColor(220, 38, 38);
-        doc.text('Discount:', summaryLabelX, currentY);
-        doc.text(`- ${symbol} ${inv.discount.toFixed(2)}`, summaryValueX, currentY, { align: 'right' });
-        currentY += 5;
-        doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      }
-
-      // Grand Total line
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('Total Payable:', summaryLabelX, currentY + 2);
-      doc.text(`${symbol} ${inv.total.toFixed(2)}`, summaryValueX, currentY + 2, { align: 'right' });
-
-      currentY += 6;
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9.5);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('Amount Paid:', summaryLabelX, currentY + 2);
-      doc.text(`${symbol} ${(inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0)).toFixed(2)}`, summaryValueX, currentY + 2, { align: 'right' });
-
-      currentY += 5;
-      doc.setFont('Helvetica', 'bold');
-      if (inv.status === 'paid') {
-        doc.setTextColor(16, 185, 129); // Green
-      } else {
-        doc.setTextColor(220, 38, 38); // Red
-      }
-      doc.text('Balance Due:', summaryLabelX, currentY + 2);
-      doc.text(`${symbol} ${(inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total)).toFixed(2)}`, summaryValueX, currentY + 2, { align: 'right' });
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-
-      // Clean Notes box block
-      let notesY = currentY - (inv.discount > 0 ? 25 : 20);
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('Notes / Terms:', 15, notesY);
-      doc.setFont('Helvetica', 'normal');
-      
-      const remarks = inv.notes || 'Default remarks: Please complete payments within due date. Thank you.';
-      const lines = doc.splitTextToSize(remarks, 110);
-      doc.text(lines, 15, notesY + 5);
-
-      // Appreciation message replacing signature
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(7);
-      doc.setTextColor(148, 163, 184); // Slate 400
-      doc.text(`Page 1 of 1 | Invoice generated via modern system console.`, 15, 285);
-      doc.text(`Thank you for your business! We appreciate your trust.`, 195, 285, { align: 'right' });
-
-      if (returnUrl) {
-        try {
-          const blob = doc.output('blob');
-          if (blob instanceof Blob) {
-            return URL.createObjectURL(blob);
-          }
-        } catch (blobErr) {
-          console.warn("Library blob fallback triggered:", blobErr);
-        }
-        const out = doc.output('bloburl');
-        return out instanceof URL ? out.toString() : (out as any).toString();
-      }
-      doc.save(`Invoice_${inv.invoiceNumber}.pdf`);
+      return saveOrPreviewPdf(doc, `Invoice_${inv.invoiceNumber || inv.id}.pdf`, returnUrl);
     } catch (err) {
       console.error('Failed to export high performance invoice PDF format:', err);
       return null;
     }
   };
 
-  useEffect(() => {
-    let activeUrl: string | null = null;
-    
-    if (activeInvoice && viewMode === 'pdf') {
-      try {
-        const url = generateInvoicePDF(activeInvoice, true);
-        if (url && typeof url === 'string') {
-          activeUrl = url;
-          setPdfPreviewUrl(url);
+  const openFullScreenPdfPreview = (inv: Invoice) => {
+    try {
+      const custMeta = customers.find(c => c.id === inv.customerId);
+      const doc = buildInvoicePdfDoc({
+        invoice: inv,
+        tenant: user,
+        customer: custMeta,
+        qrCodeBase64: activeInvoice?.id === inv.id ? qrCodeBase64 : null,
+        showLogo: showLogoOnInvoice,
+        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE' : 'INVOICE',
+        footerLeft: 'Page 1 | Invoice generated via modern system console.',
+        footerRight: 'Thank you for your business! We appreciate your trust.',
+      });
+      const payload = createPdfPreviewPayload(doc, `Invoice_${inv.invoiceNumber || inv.id}.pdf`);
+      setFullScreenPdfState(prev => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
         }
-      } catch (err) {
-        console.error('Failed to generate preview PDF:', err);
-      }
-    } else {
-      setPdfPreviewUrl(null);
+        return { invoice: inv, payload };
+      });
+    } catch (err) {
+      console.error('Failed to open full screen PDF preview:', err);
     }
+  };
 
+  const closeFullScreenPdfPreview = () => {
+    setFullScreenPdfState(prev => {
+      if (prev?.payload.blobUrl) {
+        try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+      }
+      return null;
+    });
+    setViewMode('sheet');
+  };
+
+  useEffect(() => {
     return () => {
-      if (activeUrl) {
-        try {
-          URL.revokeObjectURL(activeUrl);
-        } catch (e) {}
+      if (fullScreenPdfState?.payload.blobUrl) {
+        try { URL.revokeObjectURL(fullScreenPdfState.payload.blobUrl); } catch {}
       }
     };
-  }, [activeInvoice, viewMode, printLanguage, printSize, showLogoOnInvoice, qrCodeBase64]);
+  }, [fullScreenPdfState]);
+
+  useEffect(() => {
+    if (!showCreateModal) return;
+    const matched = customers.find(c => c.id === customerId);
+    if (matched?.phone) {
+      setAutoSendPhoneInput(matched.phone);
+    } else if (!editingInvoice) {
+      setAutoSendPhoneInput('');
+    }
+  }, [customerId, showCreateModal, customers, editingInvoice]);
+
+  const triggerAutoSendConfirmModal = (inv: Invoice, preferredPhone?: string) => {
+    try {
+      const custMeta = customers.find(c => c.id === inv.customerId);
+      const doc = buildInvoicePdfDoc({
+        invoice: inv,
+        tenant: user,
+        customer: custMeta,
+        qrCodeBase64: activeInvoice?.id === inv.id ? qrCodeBase64 : null,
+        showLogo: showLogoOnInvoice,
+        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE' : 'INVOICE',
+        footerLeft: 'Page 1 | Invoice generated via modern system console.',
+        footerRight: 'Thank you for your business! We appreciate your trust.',
+      });
+      const filename = `Invoice_${inv.invoiceNumber || inv.id}.pdf`;
+      const payload = createPdfPreviewPayload(doc, filename);
+      const initialPhone = (preferredPhone !== undefined ? preferredPhone : (custMeta?.phone || '')).trim();
+
+      setAutoSendConfirmState(prev => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+        }
+        return {
+          invoice: inv,
+          phone: initialPhone,
+          payload,
+          uploadedPdfUrl: null,
+          isPreparingPdf: true,
+        };
+      });
+
+      uploadTempPdf(payload.base64, payload.filename).then((uploaded) => {
+        setAutoSendConfirmState(prev => {
+          if (!prev || prev.invoice.id !== inv.id) return prev;
+          return {
+            ...prev,
+            uploadedPdfUrl: uploaded ? `${getBaseAppUrl()}${uploaded.downloadUrl}` : null,
+            isPreparingPdf: false,
+          };
+        });
+      }).catch(() => {
+        setAutoSendConfirmState(prev => {
+          if (!prev || prev.invoice.id !== inv.id) return prev;
+          return { ...prev, isPreparingPdf: false };
+        });
+      });
+    } catch (err) {
+      console.error('Failed to prepare auto-send PDF confirmation:', err);
+    }
+  };
+
+  const closeAutoSendConfirmModal = () => {
+    setAutoSendConfirmState(prev => {
+      if (prev?.payload.blobUrl) {
+        try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+      }
+      return null;
+    });
+  };
+
+  const buildAutoSendWhatsAppUrl = (inv: Invoice, phone: string, uploadedPdfUrl: string | null) => {
+    const trimmedPhone = phone.trim();
+    const matchingCust = customers.find(c => c.id === inv.customerId);
+    const defaultCode = getDefaultPhoneCode(user.currency);
+    const cleanPhone = cleanPhoneForWhatsApp(trimmedPhone, defaultCode);
+    const portalLink = trimmedPhone
+      ? `${getBaseAppUrl()}/?customerPhone=${encodeURIComponent(trimmedPhone)}&invoiceId=${inv.id}`
+      : `${getBaseAppUrl()}/?invoiceId=${inv.id}`;
+    const totalVal = formatMoney(inv.total);
+    const dueVal = formatMoney(inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total));
+    const custDisplay = inv.customerName || matchingCust?.name || 'Customer';
+
+    const pdfLine = uploadedPdfUrl ? `\n📄 *Download PDF Invoice:*\n${uploadedPdfUrl}\n` : '';
+    const waMsg = inv.status === 'normal'
+      ? `Hello *${custDisplay}*!\n\nYour Invoice *${inv.invoiceNumber}* from *${user.companyName}* is ready.\n*Total:* ${totalVal}${pdfLine}\n🔗 *View Invoice Online:*\n${portalLink}\n\nThank you!\n*${user.companyName}*`
+      : `Hello *${custDisplay}*!\n\nYour Invoice *${inv.invoiceNumber}* from *${user.companyName}* is ready.\n*Total:* ${totalVal}\n*Balance Due:* ${dueVal}${pdfLine}\n🔗 *View / Pay Invoice Online:*\n${portalLink}\n\nThank you!\n*${user.companyName}*`;
+
+    return {
+      cleanPhone,
+      waUrl: cleanPhone
+        ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(waMsg)}`
+        : `https://wa.me/?text=${encodeURIComponent(waMsg)}`,
+    };
+  };
+
+  const handleConfirmAutoSendNativeFile = async () => {
+    if (!autoSendConfirmState || typeof navigator === 'undefined' || typeof navigator.share !== 'function') return;
+    try {
+      const file = new File([autoSendConfirmState.payload.blob], autoSendConfirmState.payload.filename, { type: 'application/pdf' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: `Invoice #${autoSendConfirmState.invoice.invoiceNumber}`,
+          text: `Invoice #${autoSendConfirmState.invoice.invoiceNumber} from ${user.companyName}`,
+          files: [file],
+        });
+        closeAutoSendConfirmModal();
+      }
+    } catch (err) {
+      console.warn('Native PDF file share dismissed or unsupported:', err);
+    }
+  };
 
   const handleRefresh = () => {
     setInvoices(getInvoices(user.id));
@@ -659,11 +557,25 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
   };
 
   useEffect(() => {
-    window.addEventListener('db-update', handleRefresh);
-    return () => {
-      window.removeEventListener('db-update', handleRefresh);
+    setInvoices(getInvoices(user.id));
+  }, [user.id]);
+
+  useEffect(() => {
+    if (user.logoUrl) {
+      void warmLogoCache(user.logoUrl);
+    }
+  }, [user.logoUrl]);
+
+  useEffect(() => {
+    const onDbUpdate = () => {
+      setInvoices(getInvoices(user.id));
+      onRefreshStats();
     };
-  }, []);
+    window.addEventListener('db-update', onDbUpdate);
+    return () => {
+      window.removeEventListener('db-update', onDbUpdate);
+    };
+  }, [user.id]);
 
   const handleOpenPDF = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (!pdfPreviewUrl) {
@@ -757,6 +669,148 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
     setAttachedItems(attachedItems.filter((_, i) => i !== idx));
   };
 
+  const handleUpdateAttachedItem = (
+    idx: number,
+    field: 'productName' | 'quantity' | 'price',
+    rawVal: string
+  ) => {
+    setAttachedItems(prev =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        if (field === 'productName') {
+          return { ...item, productName: rawVal };
+        }
+        if (field === 'quantity') {
+          const qty = Math.max(0, parseFloat(rawVal) || 0);
+          return { ...item, quantity: qty, total: qty * (Number(item.price) || 0) };
+        }
+        const price = Math.max(0, parseFloat(rawVal) || 0);
+        return { ...item, price, total: (Number(item.quantity) || 0) * price };
+      })
+    );
+  };
+
+  const openCreateInvoiceModal = () => {
+    setValidationError('');
+    setCustSearchTerm('');
+    setAttachedItems([]);
+    setCustomerId('');
+    setManualCustomerName('');
+    setInvoiceNumber(getNextInvoiceId(user.id));
+    setDiscountInput('0');
+    setNotes(user.invoiceNotes || '');
+    setDueDate('');
+    setPaymentStatusOption('unpaid');
+    setCustomAmountPaidInput('0');
+    setPaymentMethod('bank');
+    setIsPaidOnCreation(false);
+    setIssueDate(new Date().toISOString().split('T')[0]);
+    setIssueTime('');
+    const defaultRate = user.taxRate ?? 5;
+    setIncludeTax(defaultRate > 0);
+    setTaxRateInput(String(defaultRate));
+    setSaveToRecord(true);
+    setIsManualItemMode(false);
+    setManualItemName('');
+    setManualItemPrice('');
+    setSelectedProductId('');
+    setSelectedQty('1');
+    setAutoSendWhatsApp(false);
+    setAutoSendPhoneInput('');
+    setEditingInvoice(null);
+    setShowCreateModal(true);
+  };
+
+  const openEditInvoiceModal = (inv: Invoice) => {
+    setValidationError('');
+    setCustSearchTerm('');
+    setEditingInvoice(inv);
+    setInvoiceNumber(inv.invoiceNumber || '');
+
+    const rawCustId = inv.customerId || '';
+    if (rawCustId === 'walk-in') {
+      setCustomerId('walk-in');
+      setManualCustomerName('');
+    } else if (rawCustId === 'manual' || !customers.some(c => c.id === rawCustId)) {
+      setCustomerId('manual');
+      setManualCustomerName(inv.customerName || '');
+    } else {
+      setCustomerId(rawCustId);
+      setManualCustomerName(inv.customerName || '');
+    }
+
+    const normalizedItems: InvoiceItem[] = (Array.isArray(inv.items) ? inv.items : []).map(item => {
+      const q = Number(item.quantity) || 1;
+      const p = Number(item.price) || 0;
+      const tot = item.total !== undefined ? Number(item.total) : q * p;
+      return {
+        productId: item.productId || 'custom-' + Math.random().toString(36).substring(2, 9),
+        productName: item.productName || '',
+        quantity: q,
+        price: p,
+        total: Number.isFinite(tot) ? tot : q * p,
+      };
+    });
+    setAttachedItems(normalizedItems);
+
+    setDiscountInput(String(inv.discount ?? 0));
+    setNotes(inv.notes || '');
+
+    const dStr = String(inv.date || '').trim();
+    if (dStr.includes(' ')) {
+      const spaceIdx = dStr.indexOf(' ');
+      setIssueDate(dStr.substring(0, spaceIdx));
+      setIssueTime(dStr.substring(spaceIdx + 1));
+    } else if (dStr.includes('T')) {
+      setIssueDate(dStr.split('T')[0]);
+      setIssueTime('');
+    } else {
+      setIssueDate(dStr || new Date().toISOString().split('T')[0]);
+      setIssueTime('');
+    }
+
+    const rawDue = String(inv.dueDate || '').trim();
+    setDueDate(rawDue.includes('T') ? rawDue.split('T')[0] : rawDue);
+
+    const invTaxRate = Number(inv.taxRate ?? 0);
+    setIncludeTax(invTaxRate > 0);
+    setTaxRateInput(String(invTaxRate > 0 ? invTaxRate : (user.taxRate ?? 5)));
+    setSaveToRecord(true);
+
+    if (inv.status === 'normal') {
+      setPaymentStatusOption('normal');
+      setCustomAmountPaidInput('0');
+      setIsPaidOnCreation(false);
+    } else if (inv.status === 'paid') {
+      setPaymentStatusOption('paid');
+      setCustomAmountPaidInput(String(inv.amountPaid ?? inv.total ?? 0));
+      setIsPaidOnCreation(true);
+    } else if (inv.status === 'overdue') {
+      setPaymentStatusOption('overdue');
+      setCustomAmountPaidInput(String(inv.amountPaid ?? 0));
+      setIsPaidOnCreation(false);
+    } else if (inv.amountPaid !== undefined && inv.amountPaid > 0) {
+      setPaymentStatusOption('partial');
+      setCustomAmountPaidInput(String(inv.amountPaid));
+      setIsPaidOnCreation(false);
+    } else {
+      setPaymentStatusOption('unpaid');
+      setCustomAmountPaidInput('0');
+      setIsPaidOnCreation(false);
+    }
+
+    setPaymentMethod(inv.paymentMethod || 'bank');
+    setIsManualItemMode(false);
+    setManualItemName('');
+    setManualItemPrice('');
+    setSelectedProductId('');
+    setSelectedQty('1');
+    setAutoSendWhatsApp(false);
+    const matchingCust = customers.find(c => c.id === inv.customerId);
+    setAutoSendPhoneInput(matchingCust?.phone || '');
+    setShowCreateModal(true);
+  };
+
   const handleCreateInvoiceSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setValidationError('');
@@ -839,27 +893,48 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
         }
       }
 
-      const subtotal = finalAttachedItems.reduce((sum, item) => sum + item.total, 0);
-      const taxRate = includeTax ? (user.taxRate || 5) : 0;
+      const cleanAttachedItems = finalAttachedItems.map(item => {
+        const qty = Math.max(0.01, Number(item.quantity) || 1);
+        const price = Math.max(0, Number(item.price) || 0);
+        return {
+          ...item,
+          productName: (item.productName || 'Item').trim(),
+          quantity: qty,
+          price,
+          total: qty * price,
+        };
+      });
+
+      const subtotal = cleanAttachedItems.reduce((sum, item) => sum + item.total, 0);
+      const parsedTaxRate = Math.max(0, parseFloat(taxRateInput) || 0);
+      const taxRate = includeTax && parsedTaxRate > 0 ? parsedTaxRate : 0;
       const taxAmount = (subtotal * taxRate) / 100;
       const discount = parseFloat(discountInput) || 0;
-      const total = subtotal + taxAmount - discount;
+      const total = Math.max(0, subtotal + taxAmount - discount);
 
       let calculatedAmountPaid = 0;
       let calculatedBalanceDue = total;
-      let computedStatus: 'paid' | 'unpaid' = 'unpaid';
+      let computedStatus: 'paid' | 'unpaid' | 'overdue' | 'normal' = 'unpaid';
 
-      if (paymentStatusOption === 'paid') {
+      if (paymentStatusOption === 'normal') {
+        calculatedAmountPaid = 0;
+        calculatedBalanceDue = 0;
+        computedStatus = 'normal';
+      } else if (paymentStatusOption === 'paid') {
         calculatedAmountPaid = total;
         calculatedBalanceDue = 0;
         computedStatus = 'paid';
       } else if (paymentStatusOption === 'partial') {
-        calculatedAmountPaid = parseFloat(customAmountPaidInput) || 0;
+        calculatedAmountPaid = Math.max(0, parseFloat(customAmountPaidInput) || 0);
         if (calculatedAmountPaid > total) {
           calculatedAmountPaid = total;
         }
         calculatedBalanceDue = Math.max(0, total - calculatedAmountPaid);
         computedStatus = calculatedBalanceDue === 0 ? 'paid' : 'unpaid';
+      } else if (paymentStatusOption === 'overdue') {
+        calculatedAmountPaid = Math.max(0, Math.min(total, parseFloat(customAmountPaidInput) || 0));
+        calculatedBalanceDue = Math.max(0, total - calculatedAmountPaid);
+        computedStatus = 'overdue';
       } else {
         calculatedAmountPaid = 0;
         calculatedBalanceDue = total;
@@ -867,16 +942,18 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
       }
 
       const finalDateStr = issueTime.trim() ? `${issueDate} ${issueTime.trim()}` : issueDate;
+      const resolvedInvNumber = invoiceNumber.trim() || (editingInvoice ? editingInvoice.invoiceNumber : getNextInvoiceId(user.id));
 
       let newInv: Invoice;
       if (editingInvoice) {
         newInv = {
           ...editingInvoice,
+          invoiceNumber: resolvedInvNumber,
           customerId,
           customerName,
           date: finalDateStr,
           dueDate,
-          items: finalAttachedItems,
+          items: cleanAttachedItems,
           subtotal,
           taxRate,
           taxAmount,
@@ -886,7 +963,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
           balanceDue: calculatedBalanceDue,
           notes,
           status: computedStatus,
-          paymentMethod: computedStatus === 'paid' ? paymentMethod : undefined,
+          paymentMethod: (computedStatus === 'paid' || calculatedAmountPaid > 0 || paymentMethod === 'credit') ? paymentMethod : undefined,
         };
         if (saveToRecord) {
           editInvoice(user.id, newInv);
@@ -894,12 +971,12 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
       } else {
         newInv = saveToRecord 
           ? addInvoice(user.id, {
-              invoiceNumber,
+              invoiceNumber: resolvedInvNumber,
               customerId,
               customerName,
               date: finalDateStr,
               dueDate,
-              items: finalAttachedItems,
+              items: cleanAttachedItems,
               subtotal,
               taxRate,
               taxAmount,
@@ -909,17 +986,17 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
               balanceDue: calculatedBalanceDue,
               notes,
               status: computedStatus,
-              paymentMethod: computedStatus === 'paid' ? paymentMethod : undefined
+              paymentMethod: (computedStatus === 'paid' || calculatedAmountPaid > 0 || paymentMethod === 'credit') ? paymentMethod : undefined
             })
           : {
               id: 'temp-' + Math.random().toString(36).substr(2, 9),
               tenantId: user.id,
-              invoiceNumber,
+              invoiceNumber: resolvedInvNumber,
               customerId,
               customerName,
               date: finalDateStr,
               dueDate,
-              items: finalAttachedItems,
+              items: cleanAttachedItems,
               subtotal,
               taxRate,
               taxAmount,
@@ -929,10 +1006,13 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
               balanceDue: calculatedBalanceDue,
               notes,
               status: computedStatus,
-              paymentMethod: computedStatus === 'paid' ? paymentMethod : undefined,
+              paymentMethod: (computedStatus === 'paid' || calculatedAmountPaid > 0 || paymentMethod === 'credit') ? paymentMethod : undefined,
               createdAt: new Date().toISOString()
             };
       }
+
+      const shouldAutoSendAfterSave = autoSendWhatsApp;
+      const preferredAutoSendPhone = autoSendPhoneInput;
 
       // Show saved invoice without downloading automatically.
       // Return to the previous position: If editing from list (activeInvoice is null), keep it null so we stay on list. If editing from details modal, update activeInvoice.
@@ -956,7 +1036,9 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
       setDiscountInput('0');
       setNotes(user.invoiceNotes || '');
       setInvoiceNumber(getNextInvoiceId(user.id));
-      setIncludeTax(true);
+      const defaultRate = user.taxRate ?? 5;
+      setIncludeTax(defaultRate > 0);
+      setTaxRateInput(String(defaultRate));
       setSaveToRecord(true);
       setDueDate('');
       setIssueTime('');
@@ -967,8 +1049,14 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
       setPaymentStatusOption('unpaid');
       setCustomAmountPaidInput('0');
       setIsPaidOnCreation(false);
+      setAutoSendWhatsApp(false);
+      setAutoSendPhoneInput('');
       setShowCreateModal(false);
       handleRefresh();
+
+      if (shouldAutoSendAfterSave) {
+        triggerAutoSendConfirmModal(newInv, preferredAutoSendPhone);
+      }
     } catch (err: any) {
       console.error("Invoice Submission Error:", err);
       setValidationError(err?.message || 'Error occurred while saving changes.');
@@ -1033,12 +1121,13 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
 
   const isRtl = user.language === 'ar' || user.language === 'ur';
 
-  const secondaryLang: 'ar' | 'ur' | 'hi' = user.language === 'ur' ? 'ur' : user.language === 'hi' ? 'hi' : 'ar';
+  const secondaryLang: 'ar' | 'ur' | 'bn' | 'hi' =
+    user.language === 'ur' ? 'ur' : user.language === 'bn' ? 'bn' : user.language === 'hi' ? 'hi' : 'ar';
 
-  const getBilingualValue = (key: keyof typeof bilingualTerms, lang: 'en' | 'ar' | 'ur' | 'hi' | 'bilingual') => 
+  const getBilingualValue = (key: keyof typeof bilingualTerms, lang: 'en' | 'ar' | 'ur' | 'bn' | 'hi' | 'bilingual') => 
     getBilingualValueAndForward(key, lang, secondaryLang);
 
-  const getBilingualString = (key: keyof typeof bilingualTerms, lang: 'en' | 'ar' | 'ur' | 'hi' | 'bilingual') => 
+  const getBilingualString = (key: keyof typeof bilingualTerms, lang: 'en' | 'ar' | 'ur' | 'bn' | 'hi' | 'bilingual') => 
     getBilingualStringAndForward(key, lang, secondaryLang);
 
   return (
@@ -1053,24 +1142,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
           <p className="text-xs text-slate-400 mt-0.5">Author multi-line invoice billing sheets, compute VAT ratios, and print professional copies.</p>
         </div>
         <button
-          onClick={() => {
-            setValidationError('');
-            setAttachedItems([]);
-            setCustomerId('');
-            setManualCustomerName('');
-            setInvoiceNumber(getNextInvoiceId(user.id));
-            setDiscountInput('0');
-            setNotes(user.invoiceNotes || '');
-            setDueDate('');
-            setPaymentStatusOption('unpaid');
-            setCustomAmountPaidInput('0');
-            setPaymentMethod('bank');
-            setIsPaidOnCreation(false);
-            setIssueDate(new Date().toISOString().split('T')[0]);
-            setIssueTime('');
-            setEditingInvoice(null);
-            setShowCreateModal(true);
-          }}
+          onClick={openCreateInvoiceModal}
           className="flex items-center justify-center gap-1.5 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white font-semibold text-xs px-4 py-2.5 rounded-xl transition cursor-pointer"
         >
           <Plus className="w-4 h-4" />
@@ -1104,6 +1176,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
             className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
           >
             <option value="all">All Statuses</option>
+            <option value="normal">{t.normal || 'Normal Invoice'}</option>
             <option value="paid">{t.paid}</option>
             <option value="unpaid">{t.unpaid}</option>
             <option value="overdue">{t.overdue}</option>
@@ -1114,7 +1187,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
         <div className="bg-slate-950/40 border border-slate-900 px-4 py-2 rounded-xl flex items-center justify-between text-xs">
           <span className="text-slate-400">Due Outstanding:</span>
           <span className="font-extrabold text-amber-500">
-            {formatMoney(filteredInvoices.reduce((sum, i) => sum + (i.balanceDue !== undefined ? i.balanceDue : (i.status === 'paid' ? 0 : i.total)), 0))}
+            {formatMoney(filteredInvoices.reduce((sum, i) => sum + (i.status === 'normal' ? 0 : (i.balanceDue !== undefined ? i.balanceDue : (i.status === 'paid' ? 0 : i.total))), 0))}
           </span>
         </div>
       </div>
@@ -1142,9 +1215,11 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                       ? 'bg-emerald-950/60 border border-emerald-500/30 text-emerald-400' 
                       : inv.status === 'unpaid' 
                       ? 'bg-yellow-950/60 border border-yellow-500/30 text-yellow-500' 
+                      : inv.status === 'normal'
+                      ? 'bg-indigo-950/60 border border-indigo-500/30 text-indigo-300'
                       : 'bg-red-950/60 border border-red-500/30 text-red-500'
                   }`}>
-                    {t[inv.status]} {inv.status === 'paid' && inv.paymentMethod ? `(${inv.paymentMethod === 'cash' ? '💵 Cash' : '🏛️ Bank'})` : ''}
+                    {inv.status === 'normal' ? (t.normal || 'Normal') : t[inv.status]} {inv.status === 'paid' && inv.paymentMethod ? `(${t[inv.paymentMethod as keyof typeof t] || inv.paymentMethod})` : ''}
                   </span>
                 </div>
 
@@ -1176,54 +1251,25 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 <div>
                   <p className="text-[10px] text-slate-500 font-mono">Total Net bill</p>
                   <p className="font-black text-white text-base leading-none">{formatMoney(inv.total)}</p>
-                  <div className="flex gap-2 text-[10px] mt-1.5 font-semibold">
-                    <span className="text-emerald-400">Paid: {formatMoney(inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0))}</span>
-                    <span className="text-amber-500">Due: {formatMoney(inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total))}</span>
-                  </div>
+                  {inv.status !== 'normal' && (
+                    <div className="flex gap-2 text-[10px] mt-1.5 font-semibold">
+                      <span className="text-emerald-400">Paid: {formatMoney(inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0))}</span>
+                      <span className="text-amber-500">Due: {formatMoney(inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total))}</span>
+                    </div>
+                  )}
                 </div>
                 <div className="flex gap-1.5 shrink-0 ml-2">
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setEditingInvoice(inv);
-                      setCustomerId(inv.customerId);
-                      setManualCustomerName(inv.customerName);
-                      setAttachedItems(inv.items);
-                      setDiscountInput(inv.discount.toString());
-                      setNotes(inv.notes || '');
-                      setInvoiceNumber(inv.invoiceNumber);
-                      const dStr = inv.date || '';
-                      if (dStr.includes(' ')) {
-                        const spaceIdx = dStr.indexOf(' ');
-                        setIssueDate(dStr.substring(0, spaceIdx));
-                        setIssueTime(dStr.substring(spaceIdx + 1));
-                      } else {
-                        setIssueDate(dStr);
-                        setIssueTime('');
-                      }
-                      setDueDate(inv.dueDate || '');
-                      setIncludeTax(inv.taxRate > 0);
-                      setSaveToRecord(true);
-                      if (inv.status === 'paid') {
-                        setPaymentStatusOption('paid');
-                        setIsPaidOnCreation(true);
-                      } else if (inv.amountPaid !== undefined && inv.amountPaid > 0) {
-                        setPaymentStatusOption('partial');
-                        setCustomAmountPaidInput(inv.amountPaid.toString());
-                        setIsPaidOnCreation(false);
-                      } else {
-                        setPaymentStatusOption('unpaid');
-                        setIsPaidOnCreation(false);
-                      }
-                      setPaymentMethod(inv.paymentMethod || 'bank');
-                      setShowCreateModal(true);
+                      openEditInvoiceModal(inv);
                     }}
-                    title="Edit Invoice / تعديل"
+                    title={t.edit}
                     className="bg-slate-800 hover:bg-amber-600 hover:text-white border border-slate-750 text-slate-300 px-2 py-1.5 rounded-xl cursor-pointer transition flex items-center justify-center text-[10px] font-bold gap-1"
                   >
                     <Edit className="w-3.5 h-3.5" />
-                    <span>Edit</span>
+                    <span>{t.edit}</span>
                   </button>
                   <button
                     type="button"
@@ -1231,10 +1277,22 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                       e.stopPropagation();
                       handleDelete(inv.id);
                     }}
-                    title="Delete Invoice / حذف"
+                    title={t.delete}
                     className="bg-slate-800 hover:bg-rose-600 hover:text-white border border-slate-750 text-slate-300 p-1.5 rounded-xl cursor-pointer transition flex items-center justify-center text-[10px] font-bold"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openFullScreenPdfPreview(inv);
+                    }}
+                    title="Full Screen PDF Preview"
+                    className="bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 px-2.5 py-1.5 rounded-xl cursor-pointer transition flex items-center gap-1 text-[10px] font-bold"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Preview</span>
                   </button>
                   <button
                     type="button"
@@ -1252,23 +1310,9 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      const matchingCust = customers.find(c => c.id === inv.customerId);
-                      const originalPhone = matchingCust?.phone || '';
-                      const defaultCode = getDefaultPhoneCode(user.currency);
-                      const cleanPhone = cleanPhoneForWhatsApp(originalPhone, defaultCode);
-
-                      const magicMailLink = getBaseAppUrl() + "/?customerEmail=" + encodeURIComponent(matchingCust?.email || '') + "&invoiceId=" + inv.id;
-                      const magicPhoneLink = getBaseAppUrl() + "/?customerPhone=" + encodeURIComponent(matchingCust?.phone || '') + "&invoiceId=" + inv.id;
-                      const selectedLink = matchingCust?.phone ? magicPhoneLink : magicMailLink;
-                      
-                      const totalVal = formatMoney(inv.total);
-                      const dueVal = formatMoney(inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total));
-                      const waMsg = `Hello *${inv.customerName}*!\n\nYour Invoice *${inv.invoiceNumber}* from *${user.companyName}* is ready.\n*Total:* ${totalVal}\n*Balance Due:* ${dueVal}\n\nPlease click on the link below to view, verify, or pay your invoice instantly:\n${selectedLink}\n\nThank you!\n*${user.companyName}*`;
-                      
-                      const waUrl = `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(waMsg)}`;
-                      openExternalLink(waUrl, '_blank');
+                      triggerAutoSendConfirmModal(inv);
                     }}
-                    title="Send on WhatsApp"
+                    title="Auto-Send PDF Invoice on WhatsApp"
                     className="bg-emerald-650/20 hover:bg-emerald-600 hover:text-white border border-emerald-550/30 text-emerald-300 px-2.5 py-1.5 rounded-xl cursor-pointer transition flex items-center gap-1 text-[10px] font-bold"
                   >
                     <MessageSquare className="w-3.5 h-3.5" />
@@ -1390,19 +1434,19 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                     </button>
                     <button
                       onClick={() => {
-                        setViewMode('pdf');
+                        openFullScreenPdfPreview(activeInvoice);
                       }}
                       className={`px-3 py-1 text-[10px] font-bold rounded-md transition-all cursor-pointer flex items-center gap-1 ${
-                        viewMode === 'pdf' ? 'bg-indigo-650 text-white font-extrabold shadow-sm' : 'text-slate-400 hover:text-slate-250'
+                        fullScreenPdfState ? 'bg-indigo-650 text-white font-extrabold shadow-sm' : 'text-slate-400 hover:text-slate-250'
                       }`}
-                      style={{ background: viewMode === 'pdf' ? '#4f46e5' : 'transparent' }}
+                      style={{ background: fullScreenPdfState ? '#4f46e5' : 'transparent' }}
                     >
                       📄 {user.language === 'ur' ? 'پی ڈی ایف' : 'PDF Preview'}
                     </button>
                   </div>
                 </div>
                 <div className="flex gap-1.5 flex-wrap">
-                  {activeInvoice.status !== 'paid' && (
+                  {activeInvoice.status !== 'paid' && activeInvoice.status !== 'normal' && (
                     <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-850">
                       <span className="text-[9px] font-bold text-slate-500 pl-1 uppercase shrink-0">Pay:</span>
                       <button
@@ -1422,44 +1466,11 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                     </div>
                   )}
                   <button
-                    onClick={() => {
-                      setEditingInvoice(activeInvoice);
-                      setCustomerId(activeInvoice.customerId);
-                      setManualCustomerName(activeInvoice.customerName);
-                      setAttachedItems(activeInvoice.items);
-                      setDiscountInput(activeInvoice.discount.toString());
-                      setNotes(activeInvoice.notes || '');
-                      setInvoiceNumber(activeInvoice.invoiceNumber);
-                      const dStr = activeInvoice.date || '';
-                      if (dStr.includes(' ')) {
-                        const spaceIdx = dStr.indexOf(' ');
-                        setIssueDate(dStr.substring(0, spaceIdx));
-                        setIssueTime(dStr.substring(spaceIdx + 1));
-                      } else {
-                        setIssueDate(dStr);
-                        setIssueTime('');
-                      }
-                      setDueDate(activeInvoice.dueDate || '');
-                      setIncludeTax(activeInvoice.taxRate > 0);
-                      setSaveToRecord(true);
-                      if (activeInvoice.status === 'paid') {
-                        setPaymentStatusOption('paid');
-                        setIsPaidOnCreation(true);
-                      } else if (activeInvoice.amountPaid !== undefined && activeInvoice.amountPaid > 0) {
-                        setPaymentStatusOption('partial');
-                        setCustomAmountPaidInput(activeInvoice.amountPaid.toString());
-                        setIsPaidOnCreation(false);
-                      } else {
-                        setPaymentStatusOption('unpaid');
-                        setIsPaidOnCreation(false);
-                      }
-                      setPaymentMethod(activeInvoice.paymentMethod || 'bank');
-                      setShowCreateModal(true);
-                    }}
+                    onClick={() => openEditInvoiceModal(activeInvoice)}
                     className="bg-amber-600 hover:bg-amber-750 text-white font-bold py-1.5 px-3 rounded-lg text-[10px] flex items-center gap-1.5 cursor-pointer h-[34px]"
                   >
                     <Edit className="w-3.5 h-3.5" />
-                    <span>Edit / تعديل</span>
+                    <span>{t.edit}</span>
                   </button>
                   <button
                     onClick={() => {
@@ -1468,7 +1479,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                     className="bg-rose-600/30 hover:bg-rose-650 text-rose-300 hover:text-white font-bold py-1.5 px-3 rounded-lg text-[10px] flex items-center gap-1.5 cursor-pointer h-[34px] border border-rose-500/20 animate-pulse"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete / حذف</span>
+                    <span>{t.delete}</span>
                   </button>
                   <button
                     onClick={() => generateInvoicePDF(activeInvoice)}
@@ -1489,7 +1500,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                     className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-extrabold rounded-lg text-[10px] flex items-center gap-1.5 cursor-pointer transition active:scale-95 shadow-lg shadow-rose-950/40"
                   >
                     <X className="w-3.5 h-3.5 shrink-0" />
-                    <span>{user.language === 'ur' ? 'بند کریں' : t.close || 'Close'}</span>
+                    <span>{t.close || 'Close'}</span>
                   </button>
                 </div>
               </div>
@@ -1597,7 +1608,9 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 const cleanPhone = cleanPhoneForWhatsApp(manualWhatsApp, defaultCode);
 
                 const waMsg = `Hello *${customerNameDisplay}*!\n\nYour Invoice *${activeInvoice.invoiceNumber}* from *${user.companyName}* is ready.\n*Total:* ${totalVal}\n*Balance Due:* ${dueVal}\n\nPlease click on the link below to view, verify, or pay your invoice instantly:\n${selectedLink}\n\nThank you!\n*${user.companyName}*`;
-                const waUrl = `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(waMsg)}`;
+                const waUrl = cleanPhone
+                  ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(waMsg)}`
+                  : `https://wa.me/?text=${encodeURIComponent(waMsg)}`;
 
                 if (viewMode === 'pdf') {
                   return null;
@@ -1646,25 +1659,29 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                         </div>
                       </div>
 
-                      <div className="flex gap-2 shrink-0 justify-end">
+                      <div className="flex gap-2 shrink-0 justify-end flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => triggerAutoSendConfirmModal(activeInvoice, manualWhatsApp)}
+                          className="bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer flex items-center justify-center gap-1.5 font-bold text-xs px-3.5 py-2 rounded-lg transition-all h-[34px] border border-emerald-400/20 shadow-sm"
+                          title="Auto-Send PDF Invoice to WhatsApp with confirmation"
+                        >
+                          <Send className="w-3.5 h-3.5 shrink-0" />
+                          <span>{user.language === 'ur' ? 'آٹو سینڈ PDF' : 'Auto-Send PDF'}</span>
+                        </button>
+
                         <a
                           href={waUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          onClick={(e) => {
-                            if (!manualWhatsApp) {
-                              e.preventDefault();
-                              alert('Please enter a WhatsApp phone number first.');
-                            }
-                          }}
                           className={`${
-                            manualWhatsApp 
-                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer' 
-                              : 'bg-emerald-950/50 text-emerald-700 pointer-events-none'
-                          } flex items-center justify-center gap-1.5 font-bold text-xs px-4 py-2 rounded-lg transition-all h-[34px] min-w-[100px] text-center border border-emerald-500/10`}
+                            cleanPhone 
+                              ? 'bg-emerald-700/80 hover:bg-emerald-600 text-white' 
+                              : 'bg-slate-800 hover:bg-slate-700 text-emerald-300'
+                          } cursor-pointer flex items-center justify-center gap-1.5 font-bold text-xs px-4 py-2 rounded-lg transition-all h-[34px] min-w-[100px] text-center border border-emerald-500/20`}
                         >
                           <MessageSquare className="w-3.5 h-3.5 shrink-0" />
-                          <span>WhatsApp</span>
+                          <span>{cleanPhone ? 'WhatsApp' : (user.language === 'ur' ? 'ڈائریکٹری' : 'Directory')}</span>
                         </a>
 
                         {customerEmailStr && (
@@ -1708,18 +1725,19 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                           <span>{user.language === 'ur' ? 'پی ڈی ایف لائیو پیش نظارہ' : 'Live PDF Document Preview'}</span>
                         </div>
                         <div className="flex gap-2">
-                          <a
-                            href={pdfPreviewUrl}
-                            download={`Invoice_${activeInvoice.invoiceNumber}.pdf`}
+                          <button
+                            type="button"
+                            onClick={() => generateInvoicePDF(activeInvoice)}
                             className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer text-[10px]"
                           >
                             <Download className="w-3.5 h-3.5" />
                             <span>{user.language === 'ur' ? 'ڈاؤن لوڈ کریں' : 'Download Document'}</span>
-                          </a>
+                          </button>
                           <a
                             href={isSandboxed ? `${window.location.origin}/?invoiceId=${activeInvoice.id}` : pdfPreviewUrl}
                             target="_blank"
                             rel="noopener noreferrer"
+                            onClick={handleOpenPDF}
                             className="bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1 cursor-pointer text-[10px]"
                           >
                             <span>↗️ {user.language === 'ur' ? 'نئے ٹیب میں دیکھیں' : 'Full Screen Tab'}</span>
@@ -1817,7 +1835,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                             : 'text-center w-full pt-2.5 border-t border-dashed border-slate-200'
                         }`}>
                           <h2 className="text-xs sm:text-sm font-black text-slate-900 uppercase tracking-wider">
-                            {getBilingualString('invoiceTitle', printLanguage)}
+                            {getBilingualString(Number(activeInvoice.taxAmount || 0) > 0 ? 'invoiceTitle' : 'invoiceTitleNoTax', printLanguage)}
                           </h2>
                           
                           {/* Metadata box */}
@@ -1885,20 +1903,24 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                           })()}
                         </div>
                         <div className={`min-w-0 ${printSize === 'a4' ? 'sm:col-span-5 print:col-span-5 flex flex-col ' + (isLayoutRtl ? 'sm:items-start print:items-start text-left' : 'sm:items-end print:items-end text-right') : 'text-center pt-2 border-t border-dashed border-slate-150 w-full'}`}>
-                          <h3 className="uppercase font-bold text-slate-400 tracking-wider mb-1 text-[9px]">
-                            {getBilingualValue('status', printLanguage)}
-                          </h3>
-                          <span className={`px-2.5 py-0.5 font-extrabold rounded text-[9px] border inline-block ${
-                            activeInvoice.status === 'paid' 
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-600' 
-                              : 'bg-rose-50 border-rose-200 text-rose-500'
-                          }`}>
-                            {activeInvoice.status === 'paid' ? getBilingualString('paidStatus', printLanguage) : getBilingualString('unpaidStatus', printLanguage)}
-                          </span>
-                          {activeInvoice.status === 'paid' && activeInvoice.paymentMethod && (
-                            <p className="text-[9px] text-slate-650 font-bold mt-1.5 uppercase font-mono">
-                              {getBilingualString('via', printLanguage)}: {activeInvoice.paymentMethod === 'cash' ? '💵 Cash' : '🏛️ Bank'}
-                            </p>
+                          {activeInvoice.status !== 'normal' && (
+                            <>
+                              <h3 className="uppercase font-bold text-slate-400 tracking-wider mb-1 text-[9px]">
+                                {getBilingualValue('status', printLanguage)}
+                              </h3>
+                              <span className={`px-2.5 py-0.5 font-extrabold rounded text-[9px] border inline-block ${
+                                activeInvoice.status === 'paid' 
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-600' 
+                                  : 'bg-rose-50 border-rose-200 text-rose-500'
+                              }`}>
+                                {activeInvoice.status === 'paid' ? getBilingualString('paidStatus', printLanguage) : getBilingualString('unpaidStatus', printLanguage)}
+                              </span>
+                              {activeInvoice.status === 'paid' && activeInvoice.paymentMethod && (
+                                <p className="text-[9px] text-slate-650 font-bold mt-1.5 uppercase font-mono">
+                                  {getBilingualString('via', printLanguage)}: {(translations[(printLanguage === 'bilingual' ? user.language : printLanguage) as keyof typeof translations]?.[activeInvoice.paymentMethod as keyof typeof t] || activeInvoice.paymentMethod)}
+                                </p>
+                              )}
+                            </>
                           )}
                           {(() => {
                             const linkedSale = salesList.find(s => s.invoiceId === activeInvoice.id);
@@ -1978,16 +2000,18 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                         }`}>
                           <div className="w-full sm:max-w-xs space-y-1.5 sm:space-y-2 text-[10px] sm:text-xs text-slate-700 bg-slate-50/60 p-3 sm:p-3.5 rounded-xl border border-slate-100/90">
                             <div className="flex justify-between border-b border-dashed border-slate-200/80 pb-1 items-center gap-2">
-                              <span className="truncate">{getBilingualValue('subtotal', printLanguage)}</span>
+                              <span className="truncate">{getBilingualValue(Number(activeInvoice.taxAmount || 0) > 0 ? 'subtotal' : 'subtotalNoTax', printLanguage)}</span>
                               <span className="font-bold font-mono text-slate-900 shrink-0">{formatMoney(activeInvoice.subtotal)}</span>
                             </div>
-                            <div className="flex justify-between border-b border-dashed border-slate-200/80 pb-1 items-center gap-2">
-                              <div className="flex items-center gap-1 min-w-0">
-                                <span className="truncate">{getBilingualValue('tax', printLanguage)}</span>
-                                <span className="text-[9px] text-indigo-500 font-mono font-bold shrink-0">({activeInvoice.taxRate}%)</span>
+                            {Number(activeInvoice.taxAmount || 0) > 0 && (
+                              <div className="flex justify-between border-b border-dashed border-slate-200/80 pb-1 items-center gap-2">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="truncate">{getBilingualValue('tax', printLanguage)}</span>
+                                  <span className="text-[9px] text-indigo-500 font-mono font-bold shrink-0">({activeInvoice.taxRate}%)</span>
+                                </div>
+                                <span className="font-bold font-mono text-slate-900 shrink-0">+{formatMoney(activeInvoice.taxAmount)}</span>
                               </div>
-                              <span className="font-bold font-mono text-slate-900 shrink-0">+{formatMoney(activeInvoice.taxAmount)}</span>
-                            </div>
+                            )}
                             {activeInvoice.discount > 0 && (
                               <div className="flex justify-between border-b border-rose-100 pb-1 text-rose-600 items-center gap-2">
                                 <span className="truncate">{getBilingualValue('discount', printLanguage)}</span>
@@ -1995,17 +2019,21 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                               </div>
                             )}
                             <div className="flex justify-between text-indigo-950 border-t-2 border-slate-300 pt-2 font-black text-xs sm:text-sm items-center gap-2">
-                              <span className="truncate">{getBilingualValue('totalPayable', printLanguage)}</span>
+                              <span className="truncate">{getBilingualValue(Number(activeInvoice.taxAmount || 0) > 0 ? 'totalPayable' : 'totalPayableNoTax', printLanguage)}</span>
                               <span className="font-mono shrink-0">{formatMoney(activeInvoice.total)}</span>
                             </div>
-                            <div className="flex justify-between border-b border-dashed border-slate-200/80 pb-1 text-slate-500 mt-1 items-center gap-2 text-[10px]">
-                              <span className="truncate">{getBilingualValue('amountPaid', printLanguage)}</span>
-                              <span className="font-semibold font-mono text-slate-800 shrink-0">{formatMoney(activeInvoice.amountPaid !== undefined ? activeInvoice.amountPaid : (activeInvoice.status === 'paid' ? activeInvoice.total : 0))}</span>
-                            </div>
-                            <div className="flex justify-between text-rose-600 border-b border-rose-100 pb-1 font-bold items-center gap-2 text-[10px]">
-                              <span className="truncate">{getBilingualValue('balanceDue', printLanguage)}</span>
-                              <span className="font-bold font-mono text-rose-700 shrink-0">{formatMoney(activeInvoice.balanceDue !== undefined ? activeInvoice.balanceDue : (activeInvoice.status === 'paid' ? 0 : activeInvoice.total))}</span>
-                            </div>
+                            {activeInvoice.status !== 'normal' && (
+                              <>
+                                <div className="flex justify-between border-b border-dashed border-slate-200/80 pb-1 text-slate-500 mt-1 items-center gap-2 text-[10px]">
+                                  <span className="truncate">{getBilingualValue('amountPaid', printLanguage)}</span>
+                                  <span className="font-semibold font-mono text-slate-800 shrink-0">{formatMoney(activeInvoice.amountPaid !== undefined ? activeInvoice.amountPaid : (activeInvoice.status === 'paid' ? activeInvoice.total : 0))}</span>
+                                </div>
+                                <div className="flex justify-between text-rose-600 border-b border-rose-100 pb-1 font-bold items-center gap-2 text-[10px]">
+                                  <span className="truncate">{getBilingualValue('balanceDue', printLanguage)}</span>
+                                  <span className="font-bold font-mono text-rose-700 shrink-0">{formatMoney(activeInvoice.balanceDue !== undefined ? activeInvoice.balanceDue : (activeInvoice.status === 'paid' ? 0 : activeInvoice.total))}</span>
+                                </div>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2059,19 +2087,19 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
         );
       })()}
 
-      {/* 2. Create Invoice Modal */}
+      {/* 2. Create / Edit Invoice Modal */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3">
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-3">
           <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm" onClick={() => setShowCreateModal(false)} />
 
           <motion.div
             initial={{ opacity: 0, scale: 0.95 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl max-w-xl w-full p-6 relative text-xs text-slate-300 max-h-[92vh] flex flex-col overflow-hidden"
+            className="bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl max-w-2xl w-full p-5 sm:p-6 relative text-xs text-slate-300 max-h-[92vh] flex flex-col overflow-hidden"
           >
             <h3 className="text-base font-extrabold text-white mb-3 flex items-center gap-1.5 shrink-0">
               <Calendar className="w-5 h-5 text-indigo-400" />
-              {editingInvoice ? (user.language === 'ur' ? 'انوائس میں ترمیم کریں' : 'Edit Invoice / تعديل الفاتورة') : t.createInvoice}
+              {editingInvoice ? (user.language === 'ur' ? 'انوائس میں ترمیم کریں' : user.language === 'ar' ? 'تعديل الفاتورة' : user.language === 'hi' ? 'इनवॉइस संपादित करें' : user.language === 'bn' ? 'চালান সম্পাদনা করুন' : 'Edit Invoice') : t.createInvoice}
             </h3>
 
             {validationError && (
@@ -2349,27 +2377,62 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 </div>
               </div>
 
-              {/* Attached items list review */}
+              {/* Attached items list review & inline editor */}
               {attachedItems.length > 0 && (
                 <div className="space-y-2">
-                  <span className="font-bold text-slate-400">Attached Product Register lines:</span>
-                  <div className="bg-slate-950/60 rounded-xl border border-slate-900 overflow-hidden divide-y divide-slate-900">
+                  <div className="flex justify-between items-center">
+                    <span className="font-bold text-slate-300">
+                      {user.language === 'ur' ? 'شامل کردہ اشیاء (یہاں سے براہ راست نام، تعداد یا قیمت تبدیل کریں):' : 'Attached Invoice Items (Edit Name, Qty, or Price inline):'}
+                    </span>
+                    <span className="text-[10px] text-indigo-400 font-mono font-bold">
+                      {attachedItems.length} {attachedItems.length === 1 ? 'item' : 'items'}
+                    </span>
+                  </div>
+                  <div className="bg-slate-950/70 rounded-xl border border-slate-800 overflow-hidden divide-y divide-slate-800/80">
                     {attachedItems.map((item, idx) => (
-                      <div key={idx} className="p-2.5 flex justify-between items-center text-xs">
-                        <div className="space-y-0.5">
-                          <p className="font-bold text-white">{item.productName}</p>
-                          <p className="text-[10px] text-slate-500 font-mono">
-                            {item.quantity} units x {formatMoney(item.price)}
-                          </p>
+                      <div key={idx} className="p-2.5 grid grid-cols-12 gap-2 items-center text-xs">
+                        <div className="col-span-12 sm:col-span-5 space-y-0.5">
+                          <label className="text-[9px] text-slate-500 uppercase font-bold block">Item / Description</label>
+                          <input
+                            type="text"
+                            value={item.productName}
+                            onChange={(e) => handleUpdateAttachedItem(idx, 'productName', e.target.value)}
+                            className="w-full bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-white font-semibold outline-none text-xs"
+                          />
                         </div>
-                        <div className="flex items-center gap-3">
-                          <span className="font-black text-slate-200">{formatMoney(item.total)}</span>
+                        <div className="col-span-4 sm:col-span-2 space-y-0.5">
+                          <label className="text-[9px] text-slate-500 uppercase font-bold block">Qty</label>
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="any"
+                            value={item.quantity}
+                            onChange={(e) => handleUpdateAttachedItem(idx, 'quantity', e.target.value)}
+                            className="w-full bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-lg px-2 py-1.5 text-white font-mono outline-none text-xs"
+                          />
+                        </div>
+                        <div className="col-span-5 sm:col-span-2 space-y-0.5">
+                          <label className="text-[9px] text-slate-500 uppercase font-bold block">Unit Price</label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={item.price}
+                            onChange={(e) => handleUpdateAttachedItem(idx, 'price', e.target.value)}
+                            className="w-full bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-lg px-2 py-1.5 text-white font-mono outline-none text-xs"
+                          />
+                        </div>
+                        <div className="col-span-3 sm:col-span-3 flex items-center justify-end gap-2 pt-3 sm:pt-4">
+                          <span className="font-black text-indigo-300 font-mono text-[11px] truncate" title={formatMoney(item.total)}>
+                            {formatMoney(item.total)}
+                          </span>
                           <button
                             type="button"
                             onClick={() => handleRemoveItem(idx)}
-                            className="text-rose-400 font-bold hover:underline cursor-pointer"
+                            title="Remove Line"
+                            className="text-rose-400 hover:text-rose-300 p-1 rounded hover:bg-rose-950/40 cursor-pointer shrink-0"
                           >
-                            <Trash2 className="w-3.5 h-3.5 inline" />
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>
@@ -2396,20 +2459,51 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 <div className="space-y-3">
                   <span className="font-bold text-[10px] uppercase text-indigo-400 tracking-wider block font-sans">Calculation & Payment Settings</span>
                   
-                  <label className="font-semibold text-slate-300 flex items-center gap-2 select-none cursor-pointer text-[11px] hover:text-white transition pb-1.5 border-b border-slate-800/50">
-                    <input
-                      type="checkbox"
-                      checked={includeTax}
-                      onChange={(e) => setIncludeTax(e.target.checked)}
-                      className="rounded border-slate-800 bg-slate-950 focus:ring-0 text-indigo-500 w-4 h-4 cursor-pointer"
-                    />
-                    <span>Include Tax / VAT ({user.taxRate || 5}%)</span>
-                  </label>
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800/50">
+                    <label className="font-semibold text-slate-300 flex items-center gap-2 select-none cursor-pointer text-[11px] hover:text-white transition">
+                      <input
+                        type="checkbox"
+                        checked={includeTax}
+                        onChange={(e) => setIncludeTax(e.target.checked)}
+                        className="rounded border-slate-800 bg-slate-950 focus:ring-0 text-indigo-500 w-4 h-4 cursor-pointer"
+                      />
+                      <span>Include Tax / VAT (%)</span>
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max="100"
+                        disabled={!includeTax}
+                        value={taxRateInput}
+                        onChange={(e) => setTaxRateInput(e.target.value)}
+                        className={`w-16 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-right font-mono text-[11px] outline-none focus:border-indigo-500 ${
+                          includeTax ? 'text-white' : 'text-slate-600 opacity-50'
+                        }`}
+                      />
+                      <span className="text-[11px] text-slate-400 font-bold">%</span>
+                    </div>
+                  </div>
 
                   {/* Payment Status selector */}
                   <div className="space-y-1.5">
                     <span className="text-[10px] text-slate-400 font-bold block">Invoice Status:</span>
-                    <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+                    <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPaymentStatusOption('normal');
+                          setIsPaidOnCreation(false);
+                        }}
+                        className={`py-1 px-1 text-[9px] font-bold rounded cursor-pointer text-center transition ${
+                          paymentStatusOption === 'normal'
+                            ? 'bg-indigo-700 border border-indigo-500 text-white'
+                            : 'text-slate-400 hover:text-slate-250 hover:bg-slate-900'
+                        }`}
+                      >
+                        Normal
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -2422,7 +2516,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                             : 'text-slate-400 hover:text-slate-250 hover:bg-slate-900'
                         }`}
                       >
-                        Unpaid
+                        {t.unpaid}
                       </button>
                       <button
                         type="button"
@@ -2436,7 +2530,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                             : 'text-slate-400 hover:text-slate-250 hover:bg-slate-900'
                         }`}
                       >
-                        Paid
+                        {t.paid}
                       </button>
                       <button
                         type="button"
@@ -2450,13 +2544,38 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                             : 'text-slate-400 hover:text-slate-250 hover:bg-slate-900'
                         }`}
                       >
-                        Partial
+                        {user.language === 'ur' ? 'جزوی' : user.language === 'ar' ? 'جزئي' : user.language === 'hi' ? 'आंशिक' : user.language === 'bn' ? 'আংশিক' : 'Partial'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPaymentStatusOption('overdue');
+                          setIsPaidOnCreation(false);
+                        }}
+                        className={`py-1 px-1 text-[9px] font-bold rounded cursor-pointer text-center transition ${
+                          paymentStatusOption === 'overdue'
+                            ? 'bg-red-950 border border-red-600 text-red-100'
+                            : 'text-slate-400 hover:text-slate-250 hover:bg-slate-900'
+                        }`}
+                      >
+                        {t.overdue}
                       </button>
                     </div>
+                    <p className="text-[10px] text-slate-400 leading-snug pt-0.5">
+                      {paymentStatusOption === 'paid'
+                        ? (user.language === 'ur' ? '✅ پوری رقم ڈیش بورڈ سیلز اور کیش/بینک وصولی میں شامل ہوگی۔' : '✅ Adds full amount to Total Sales & Cash/Bank Collected on Dashboard.')
+                        : paymentStatusOption === 'partial'
+                        ? (user.language === 'ur' ? '🌗 موصول شدہ رقم کیش/بینک میں اور بقایا رقم واجب الوصول (Due) میں شامل ہوگی۔' : '🌗 Records paid portion in Collected Cash and remaining balance in Pending Receivables.')
+                        : paymentStatusOption === 'normal'
+                        ? (user.language === 'ur' ? '📄 نارمل بل کے طور پر کل سیلز اور ڈیش بورڈ میں شامل ہوگا۔' : '📄 Recorded as a standard billed invoice in Total Sales & Dashboard.')
+                        : paymentStatusOption === 'overdue'
+                        ? (user.language === 'ur' ? '⚠️ واجب الادا (Overdue) انوائس کے طور پر ٹوٹل سیلز اور بقایا رقم میں شامل ہوگی۔' : '⚠️ Marked Overdue; included in Total Sales & Pending Receivables until paid.')
+                        : (user.language === 'ur' ? '⏳ کل سیلز اور واجب الوصول (Pending Receivables) میں شامل ہوگا جب تک ادائیگی نہ ہو۔' : '⏳ Adds to Total Sales & Pending Receivables until marked Paid.')}
+                    </p>
                   </div>
 
-                  {/* Prompt custom amount paid if Partial */}
-                  {paymentStatusOption === 'partial' && (
+                  {/* Prompt custom amount paid if Partial or Overdue */}
+                  {(paymentStatusOption === 'partial' || paymentStatusOption === 'overdue') && (
                     <div className="space-y-1 bg-slate-950 p-2 rounded-lg border border-slate-850">
                       <span className="text-[10px] text-indigo-400 font-semibold block">Enter Amount Received ({symbol}):</span>
                       <input
@@ -2470,40 +2589,37 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                     </div>
                   )}
 
-                  {/* Payment method toggle for Paid / Partial */}
-                  {paymentStatusOption !== 'unpaid' && (
-                    <div className="pt-1.5 space-y-1 bg-slate-950/60 p-2 rounded-lg border border-slate-900/50">
-                      <span className="text-[9px] text-indigo-400 font-bold block uppercase tracking-wider">Payment Method</span>
-                      <div className="flex gap-4">
-                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white transition text-[11px]">
-                          <input
-                            type="radio"
-                            name="payment_method_creation"
-                            value="bank"
-                            checked={paymentMethod === 'bank'}
-                            onChange={() => setPaymentMethod('bank')}
-                            className="text-indigo-500 bg-slate-950 border-slate-800 focus:ring-0 w-3.5 h-3.5"
-                          />
-                          <span>🏛️ Bank</span>
-                        </label>
-                        <label className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white transition text-[11px]">
-                          <input
-                            type="radio"
-                            name="payment_method_creation"
-                            value="cash"
-                            checked={paymentMethod === 'cash'}
-                            onChange={() => setPaymentMethod('cash')}
-                            className="text-indigo-500 bg-slate-950 border-slate-800 focus:ring-0 w-3.5 h-3.5"
-                          />
-                          <span>💵 Cash</span>
-                        </label>
+                  {/* Payment method toggle */}
+                  {(paymentStatusOption === 'paid' || paymentStatusOption === 'partial' || paymentStatusOption === 'unpaid' || paymentStatusOption === 'overdue') && (
+                    <div className="pt-1.5 space-y-1.5 bg-slate-950/60 p-2 rounded-lg border border-slate-900/50">
+                      <span className="text-[9px] text-indigo-400 font-bold block uppercase tracking-wider">{t.paymentMethod}</span>
+                      <div className="flex flex-wrap gap-3">
+                        {([
+                          { id: 'bank', label: `🏛️ ${t.bank}` },
+                          { id: 'cash', label: `💵 ${t.cash}` },
+                          { id: 'card', label: `💳 ${t.card}` },
+                          { id: 'credit', label: `📒 ${t.credit}` },
+                          { id: 'other', label: `🔁 ${t.other}` },
+                        ] as const).map(pm => (
+                          <label key={pm.id} className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white transition text-[11px]">
+                            <input
+                              type="radio"
+                              name="payment_method_creation"
+                              value={pm.id}
+                              checked={paymentMethod === pm.id}
+                              onChange={() => setPaymentMethod(pm.id)}
+                              className="text-indigo-500 bg-slate-950 border-slate-800 focus:ring-0 w-3.5 h-3.5"
+                            />
+                            <span>{pm.label}</span>
+                          </label>
+                        ))}
                       </div>
                     </div>
                   )}
                 </div>
 
-                <div className="space-y-2 border-t md:border-t-0 md:border-l border-slate-800/80 pt-2 md:pt-0 md:pl-4">
-                  <span className="font-bold text-[10px] uppercase text-emerald-400 tracking-wider block">Database Storage Options</span>
+                <div className="space-y-3 border-t md:border-t-0 md:border-l border-slate-800/80 pt-2 md:pt-0 md:pl-4">
+                  <span className="font-bold text-[10px] uppercase text-emerald-400 tracking-wider block">Database & WhatsApp Auto-Send</span>
                   
                   <label className="font-semibold text-slate-300 flex items-start gap-2 select-none cursor-pointer text-[11px] hover:text-white transition">
                     <input
@@ -2513,10 +2629,62 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                       className="rounded border-slate-800 bg-slate-950 focus:ring-0 text-indigo-500 w-4 h-4 cursor-pointer mt-0.5 shrink-0"
                     />
                     <div>
-                      <p>Save Invoice to System History</p>
-                      <p className="text-[9px] text-slate-500 font-normal mt-0.5 leading-tight">If unchecked, generates and downloads PDF offline immediately without any persistent system database record.</p>
+                      <p>Save Invoice to History & Dashboard</p>
+                      <p className="text-[9px] text-slate-500 font-normal mt-0.5 leading-tight">If unchecked, generates and downloads PDF offline immediately without updating Dashboard or database history.</p>
                     </div>
                   </label>
+
+                  <div className={`p-2.5 rounded-xl border transition-all ${
+                    autoSendWhatsApp
+                      ? 'bg-emerald-950/35 border-emerald-500/40'
+                      : 'bg-slate-950/50 border-slate-800/80'
+                  }`}>
+                    <label className="font-semibold text-slate-200 flex items-start gap-2 select-none cursor-pointer text-[11px] hover:text-white transition">
+                      <input
+                        type="checkbox"
+                        checked={autoSendWhatsApp}
+                        onChange={(e) => setAutoSendWhatsApp(e.target.checked)}
+                        className="rounded border-slate-700 bg-slate-950 focus:ring-0 text-emerald-500 w-4 h-4 cursor-pointer mt-0.5 shrink-0"
+                      />
+                      <div>
+                        <p className="flex items-center gap-1.5 font-bold text-emerald-300">
+                          <Send className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {user.language === 'ur'
+                              ? 'واٹس ایپ پر پی ڈی ایف انوائس آٹو سینڈ کریں'
+                              : user.language === 'ar'
+                              ? 'إرسال فاتورة PDF تلقائياً إلى واتساب العميل'
+                              : user.language === 'hi'
+                              ? 'WhatsApp पर PDF इनवॉइस ऑटो-सेंड करें'
+                              : user.language === 'bn'
+                              ? 'WhatsApp-এ PDF ইনভয়েস অটো-সেন্ড করুন'
+                              : 'Auto-Send PDF Invoice to WhatsApp'}
+                          </span>
+                        </p>
+                        <p className="text-[9px] text-slate-400 font-normal mt-0.5 leading-tight">
+                          {user.language === 'ur'
+                            ? 'انوائس محفوظ ہونے پر کسٹمر کے واٹس ایپ پر بھیجنے سے پہلے تصدیق پوچھی جائے گی۔'
+                            : 'After saving, a confirmation prompt will appear before auto-sending the PDF invoice to the customer WhatsApp.'}
+                        </p>
+                      </div>
+                    </label>
+
+                    {autoSendWhatsApp && (
+                      <div className="mt-2.5 pl-6 space-y-1">
+                        <span className="text-[9px] font-bold text-emerald-400 uppercase tracking-wider block">
+                          {user.language === 'ur' ? 'کسٹمر واٹس ایپ نمبر:' : 'Customer WhatsApp Number:'}
+                        </span>
+                        <input
+                          type="text"
+                          value={autoSendPhoneInput}
+                          onChange={(e) => setAutoSendPhoneInput(e.target.value)}
+                          placeholder="e.g. 923001234567"
+                          dir="ltr"
+                          className="w-full bg-slate-900 border border-emerald-500/40 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono outline-none focus:border-emerald-400"
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -2534,58 +2702,65 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
               {attachedItems.length > 0 && (
                 <div className="bg-slate-950 border border-slate-900 p-4 rounded-xl space-y-2.5 text-xs text-slate-300 shrink-0">
                   <div className="flex justify-between items-center pb-2 border-b border-slate-900">
-                    <div>
-                      <span className="text-slate-500">VAT Standard ({includeTax ? (user.taxRate || 5) : 0}%):</span>
-                      <span className="text-slate-300 ml-1">
-                        {formatMoney((attachedItems.reduce((sum, item) => sum + item.total, 0) * (includeTax ? (user.taxRate || 5) : 0)) / 100)}
-                      </span>
-                    </div>
-                    <div>
+                    {includeTax && (parseFloat(taxRateInput) || 0) > 0 && (
+                      <div>
+                        <span className="text-slate-500">VAT / Tax ({parseFloat(taxRateInput) || 0}%):</span>
+                        <span className="text-slate-300 ml-1">
+                          {formatMoney((attachedItems.reduce((sum, item) => sum + item.total, 0) * (parseFloat(taxRateInput) || 0)) / 100)}
+                        </span>
+                      </div>
+                    )}
+                    <div className={!(includeTax && (parseFloat(taxRateInput) || 0) > 0) ? 'ml-auto' : ''}>
                       <span className="text-slate-300 font-bold uppercase">Estimated Bill Total:</span>
                       <span className="text-sm font-black text-indigo-400 ml-1">
                         {(() => {
                           const sub = attachedItems.reduce((sum, item) => sum + item.total, 0);
-                          const tax = includeTax ? ((sub * (user.taxRate || 5)) / 100) : 0;
+                          const rate = includeTax ? Math.max(0, parseFloat(taxRateInput) || 0) : 0;
+                          const tax = (sub * rate) / 100;
                           const disc = parseFloat(discountInput) || 0;
-                          return formatMoney(sub + tax - disc);
+                          return formatMoney(Math.max(0, sub + tax - disc));
                         })()}
                       </span>
                     </div>
                   </div>
 
-                  <div className="flex justify-between items-center text-[10px] sm:text-xs">
-                    <div>
-                      <span className="text-emerald-500 font-bold">💵 Cash/Bank Paid:</span>
-                      <span className="text-emerald-400 font-bold ml-1 font-mono">
-                        {(() => {
-                          const sub = attachedItems.reduce((sum, item) => sum + item.total, 0);
-                          const tax = includeTax ? ((sub * (user.taxRate || 5)) / 100) : 0;
-                          const disc = parseFloat(discountInput) || 0;
-                          const gTotal = sub + tax - disc;
-                          
-                          if (paymentStatusOption === 'paid') return formatMoney(gTotal);
-                          if (paymentStatusOption === 'partial') return formatMoney(parseFloat(customAmountPaidInput) || 0);
-                          return formatMoney(0);
-                        })()}
-                      </span>
+                  {paymentStatusOption !== 'normal' && (
+                    <div className="flex justify-between items-center text-[10px] sm:text-xs">
+                      <div>
+                        <span className="text-emerald-500 font-bold">💵 Cash/Bank Paid:</span>
+                        <span className="text-emerald-400 font-bold ml-1 font-mono">
+                          {(() => {
+                            const sub = attachedItems.reduce((sum, item) => sum + item.total, 0);
+                            const rate = includeTax ? Math.max(0, parseFloat(taxRateInput) || 0) : 0;
+                            const tax = (sub * rate) / 100;
+                            const disc = parseFloat(discountInput) || 0;
+                            const gTotal = Math.max(0, sub + tax - disc);
+                            
+                            if (paymentStatusOption === 'paid') return formatMoney(gTotal);
+                            if (paymentStatusOption === 'partial' || paymentStatusOption === 'overdue') return formatMoney(Math.min(gTotal, Math.max(0, parseFloat(customAmountPaidInput) || 0)));
+                            return formatMoney(0);
+                          })()}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-rose-500 font-bold">🚩 Remaining Due:</span>
+                        <span className="text-rose-400 font-bold ml-1 font-mono">
+                          {(() => {
+                            const sub = attachedItems.reduce((sum, item) => sum + item.total, 0);
+                            const rate = includeTax ? Math.max(0, parseFloat(taxRateInput) || 0) : 0;
+                            const tax = (sub * rate) / 100;
+                            const disc = parseFloat(discountInput) || 0;
+                            const gTotal = Math.max(0, sub + tax - disc);
+                            
+                            let p = 0;
+                            if (paymentStatusOption === 'paid') p = gTotal;
+                            else if (paymentStatusOption === 'partial' || paymentStatusOption === 'overdue') p = Math.min(gTotal, Math.max(0, parseFloat(customAmountPaidInput) || 0));
+                            return formatMoney(Math.max(0, gTotal - p));
+                          })()}
+                        </span>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-rose-500 font-bold">🚩 Remaining Due:</span>
-                      <span className="text-rose-400 font-bold ml-1 font-mono">
-                        {(() => {
-                          const sub = attachedItems.reduce((sum, item) => sum + item.total, 0);
-                          const tax = includeTax ? ((sub * (user.taxRate || 5)) / 100) : 0;
-                          const disc = parseFloat(discountInput) || 0;
-                          const gTotal = sub + tax - disc;
-                          
-                          let p = 0;
-                          if (paymentStatusOption === 'paid') p = gTotal;
-                          else if (paymentStatusOption === 'partial') p = parseFloat(customAmountPaidInput) || 0;
-                          return formatMoney(Math.max(0, gTotal - p));
-                        })()}
-                      </span>
-                    </div>
-                  </div>
+                  )}
                 </div>
               )}
 
@@ -2605,7 +2780,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                   type="submit"
                   className="px-4 py-2.5 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white rounded-xl font-bold hover:shadow-lg transition cursor-pointer"
                 >
-                  {editingInvoice ? (user.language === 'ur' ? 'محفوظ کریں' : 'Save Changes / حفظ التعديلات') : 'Generate Invoices'}
+                  {editingInvoice ? t.save : t.createInvoice}
                 </button>
               </div>
             </form>
@@ -2716,13 +2891,9 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 </p>
                 {activeInvoice && (
                   <button
+                    type="button"
                     onClick={() => {
-                      const link = document.createElement('a');
-                      link.href = pdfPreviewUrl || '';
-                      link.download = `Invoice_${activeInvoice.invoiceNumber}.pdf`;
-                      document.body.appendChild(link);
-                      link.click();
-                      document.body.removeChild(link);
+                      generateInvoicePDF(activeInvoice);
                       setShowSandboxNotice(false);
                     }}
                     className="w-full mt-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 rounded-lg flex items-center justify-center gap-1.5 cursor-pointer text-xs"
@@ -2750,7 +2921,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 onClick={() => setShowSandboxNotice(false)}
                 className="bg-slate-800 hover:bg-slate-750 text-white font-bold py-2 px-4 rounded-xl cursor-pointer"
               >
-                {user.language === 'ur' ? 'ٹھیک ہے / بند کریں' : 'Understood, Close'}
+                {t.close || 'Close'}
               </button>
             </div>
           </motion.div>
@@ -2772,6 +2943,241 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
         message="Are you sure you want to delete this invoice? The record of sales connected with this invoice will be deleted completely. This action stands irreversible."
         language={user.language}
       />
+
+      {fullScreenPdfState && (() => {
+        const previewInv = fullScreenPdfState.invoice;
+        const matchingCust = customers.find(c => c.id === previewInv.customerId);
+        const balDue = previewInv.status === 'normal'
+          ? 0
+          : (previewInv.balanceDue !== undefined ? previewInv.balanceDue : (previewInv.status === 'paid' ? 0 : previewInv.total));
+        const sharePhone = matchingCust?.phone || (activeInvoice?.id === previewInv.id ? manualWhatsApp : '') || '';
+        const shareUrl = sharePhone
+          ? `${getBaseAppUrl()}/?customerPhone=${encodeURIComponent(sharePhone)}&invoiceId=${previewInv.id}`
+          : matchingCust?.email
+          ? `${getBaseAppUrl()}/?customerEmail=${encodeURIComponent(matchingCust.email)}&invoiceId=${previewInv.id}`
+          : `${getBaseAppUrl()}/?invoiceId=${previewInv.id}`;
+
+        return (
+          <FullScreenPdfPreview
+            pdfPayload={fullScreenPdfState.payload}
+            title={`Invoice #${previewInv.invoiceNumber}`}
+            subtitle={previewInv.customerName || matchingCust?.name}
+            language={user.language}
+            onBack={closeFullScreenPdfPreview}
+            onDownload={() => generateInvoicePDF(previewInv)}
+            onPrint={activeInvoice?.id === previewInv.id ? triggerBrowserPrint : undefined}
+            shareContext={{
+              invoiceId: previewInv.id,
+              invoiceNumber: previewInv.invoiceNumber,
+              customerName: previewInv.customerName || matchingCust?.name || 'Customer',
+              customerPhone: sharePhone,
+              customerEmail: matchingCust?.email || '',
+              companyName: user.companyName,
+              currency: user.currency,
+              totalFormatted: formatMoney(previewInv.total),
+              balanceFormatted: formatMoney(balDue),
+              isNormalInvoice: previewInv.status === 'normal',
+              shareUrl,
+            }}
+          />
+        );
+      })()}
+
+      {/* Auto-Send PDF to WhatsApp Confirmation Modal */}
+      {autoSendConfirmState && (() => {
+        const confirmInv = autoSendConfirmState.invoice;
+        const { cleanPhone: cleanConfirmPhone, waUrl: directConfirmWaUrl } = buildAutoSendWhatsAppUrl(
+          confirmInv,
+          autoSendConfirmState.phone,
+          autoSendConfirmState.uploadedPdfUrl
+        );
+        const canNativeFileShare = typeof navigator !== 'undefined' &&
+          typeof navigator.share === 'function' &&
+          typeof navigator.canShare === 'function' &&
+          (() => {
+            try {
+              const f = new File([autoSendConfirmState.payload.blob], autoSendConfirmState.payload.filename, { type: 'application/pdf' });
+              return navigator.canShare({ files: [f] });
+            } catch {
+              return false;
+            }
+          })();
+
+        const confirmCopy =
+          user.language === 'ur'
+            ? {
+                title: 'واٹس ایپ آٹو سینڈ کی تصدیق',
+                question: 'کیا آپ واقعی یہ پی ڈی ایف انوائس کسٹمر کے واٹس ایپ پر آٹو سینڈ کرنا چاہتے ہیں؟',
+                phoneLabel: 'کسٹمر کا واٹس ایپ نمبر (ڈائریکٹری کے لیے خالی چھوڑ دیں)',
+                preparing: 'پی ڈی ایف لنک تیار ہو رہا ہے...',
+                ready: 'پی ڈی ایف فائل اور لنک تیار ہے',
+                cancel: 'نہیں، منسوخ کریں',
+                confirmDirect: `ہاں، براہ راست بھیجیں (+${cleanConfirmPhone})`,
+                selectDirectory: 'فون ڈائریکٹری سے منتخب کریں',
+              }
+            : user.language === 'ar'
+            ? {
+                title: 'تأكيد الإرسال التلقائي إلى واتساب',
+                question: 'هل تريد حقاً إرسال فاتورة PDF هذه تلقائياً إلى واتساب العميل؟',
+                phoneLabel: 'رقم واتساب العميل (اتركه فارغاً للاختيار من الدليل)',
+                preparing: 'جاري تجهيز رابط ملف PDF...',
+                ready: 'ملف PDF والرابط جاهزان',
+                cancel: 'لا، إلغاء',
+                confirmDirect: `نعم، إرسال مباشر (+${cleanConfirmPhone})`,
+                selectDirectory: 'اختيار من دليل الهاتف',
+              }
+            : user.language === 'hi'
+            ? {
+                title: 'WhatsApp ऑटो-सेंड की पुष्टि करें',
+                question: 'क्या आप वाकई इस PDF इनवॉइस को ग्राहक के WhatsApp पर ऑटो-सेंड करना चाहते हैं?',
+                phoneLabel: 'ग्राहक का WhatsApp नंबर (डायरेक्टरी के लिए खाली छोड़ें)',
+                preparing: 'PDF लिंक तैयार हो रहा है...',
+                ready: 'PDF फ़ाइल और लिंक तैयार है',
+                cancel: 'नहीं, रद्द करें',
+                confirmDirect: `हाँ, सीधे भेजें (+${cleanConfirmPhone})`,
+                selectDirectory: 'फ़ोन डायरेक्टरी से चुनें',
+              }
+            : user.language === 'bn'
+            ? {
+                title: 'WhatsApp অটো-সেন্ড নিশ্চিত করুন',
+                question: 'আপনি কি সত্যিই গ্রাহকের WhatsApp-এ এই PDF ইনভয়েসটি অটো-সেন্ড করতে চান?',
+                phoneLabel: 'গ্রাহকের WhatsApp নম্বর (ডিরেক্টরির জন্য খালি রাখুন)',
+                preparing: 'PDF লিংক তৈরি হচ্ছে...',
+                ready: 'PDF ফাইল ও লিংক প্রস্তুত',
+                cancel: 'না, বাতিল করুন',
+                confirmDirect: `হ্যাঁ, সরাসরি পাঠান (+${cleanConfirmPhone})`,
+                selectDirectory: 'ফোন ডিরেক্টরি থেকে বাছুন',
+              }
+            : {
+                title: 'Confirm Auto-Send to WhatsApp',
+                question: "Do you really want to auto-send this PDF invoice to the customer's WhatsApp?",
+                phoneLabel: 'Customer WhatsApp Number (leave empty to pick from directory)',
+                preparing: 'Preparing direct PDF link...',
+                ready: 'PDF file & direct link ready',
+                cancel: 'No, Cancel',
+                confirmDirect: `Yes, Send Direct (+${cleanConfirmPhone})`,
+                selectDirectory: 'Select from Phone Directory',
+              };
+
+        return (
+          <div className="fixed inset-0 z-[140] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm">
+            <div className="absolute inset-0" onClick={closeAutoSendConfirmModal} />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              className="relative z-10 w-full max-w-md bg-slate-900 border border-emerald-500/35 rounded-2xl p-5 sm:p-6 shadow-2xl space-y-4 text-xs"
+              dir={user.language === 'ar' || user.language === 'ur' ? 'rtl' : 'ltr'}
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                    <Send className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white">{confirmCopy.title}</h3>
+                    <p className="text-[11px] text-slate-400">
+                      #{confirmInv.invoiceNumber} • {confirmInv.customerName}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeAutoSendConfirmModal}
+                  className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-amber-200 font-semibold leading-relaxed">
+                {confirmCopy.question}
+              </div>
+
+              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-400">Invoice Total:</span>
+                  <span className="font-mono font-black text-white">{formatMoney(confirmInv.total)}</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold">
+                  {autoSendConfirmState.isPreparingPdf ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin" />
+                      <span className="text-indigo-300">{confirmCopy.preparing}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-emerald-300">{confirmCopy.ready} ({autoSendConfirmState.payload.filename})</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-slate-300 block">{confirmCopy.phoneLabel}</label>
+                <input
+                  type="text"
+                  value={autoSendConfirmState.phone}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setAutoSendConfirmState(prev => prev ? { ...prev, phone: val, errorMsg: undefined } : null);
+                  }}
+                  placeholder="e.g. 923001234567"
+                  dir="ltr"
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono outline-none"
+                />
+                {autoSendConfirmState.errorMsg && (
+                  <p className="text-[11px] text-rose-400 font-semibold">{autoSendConfirmState.errorMsg}</p>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2 pt-2">
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    onClick={closeAutoSendConfirmModal}
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold transition cursor-pointer"
+                  >
+                    {confirmCopy.cancel}
+                  </button>
+                  {cleanConfirmPhone ? (
+                    <a
+                      href={directConfirmWaUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={closeAutoSendConfirmModal}
+                      className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-950/50 transition cursor-pointer text-center"
+                    >
+                      <MessageSquare className="w-4 h-4 shrink-0" />
+                      <span>{confirmCopy.confirmDirect}</span>
+                    </a>
+                  ) : canNativeFileShare ? (
+                    <button
+                      type="button"
+                      onClick={handleConfirmAutoSendNativeFile}
+                      className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold flex items-center justify-center gap-1.5 shadow-lg shadow-indigo-950/50 transition cursor-pointer"
+                    >
+                      <Send className="w-4 h-4 shrink-0" />
+                      <span>{confirmCopy.selectDirectory}</span>
+                    </button>
+                  ) : (
+                    <a
+                      href={directConfirmWaUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={closeAutoSendConfirmModal}
+                      className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-950/50 transition cursor-pointer text-center"
+                    >
+                      <MessageSquare className="w-4 h-4 shrink-0" />
+                      <span>{confirmCopy.selectDirectory}</span>
+                    </a>
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

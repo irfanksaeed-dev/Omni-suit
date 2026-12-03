@@ -6,5 +6,7 @@
   "firestoreDatabaseId": "ai-studio-192f3d82-aca3-46d1-8f56-b6dcd4d6e218",
   "storageBucket": "centering-exchanger-t07pf.firebasestorage.app",
   "messagingSenderId": "230399945155",
-  "measurementId": ""
+  "measurementId": "",
+  "oAuthClientId": "230399945155-l0b07o8cekhi2a9bhlr7nhi99ot3fr14.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
 }

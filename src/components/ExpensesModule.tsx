@@ -12,8 +12,8 @@ interface ExpensesModuleProps {
 }
 
 export default function ExpensesModule({ user, onRefreshStats }: ExpensesModuleProps) {
-  const t = translations[user.language];
-  const symbol = currencySymbols[user.currency];
+  const t = translations[user.language] || translations.en;
+  const symbol = currencySymbols[user.currency] || '$';
 
   const [expenses, setExpenses] = useState<Expense[]>(() => getExpenses(user.id));
   const [searchTerm, setSearchTerm] = useState('');

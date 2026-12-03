@@ -2,10 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { UserTenant, Customer, Invoice, CustomerPayment, CustomerReturn, Product } from '../types';
 import { translations } from '../translations';
 import { getCustomers, addCustomer, editCustomer, deleteCustomer, getNextCustomerId, toggleCustomerBlock, toggleCustomerApproval, getInvoices, getCustomerPayments, addCustomerPayment, deleteCustomerPayment, getCustomerReturns, addCustomerReturn, deleteCustomerReturn, getProducts } from '../db';
-import { Plus, Search, Trash2, Edit2, Contact, Phone, Mail, MapPin, User, ArrowRight, ShieldAlert, Check, Copy, KeyRound, Accessibility, RefreshCw, ArrowLeft, Receipt, CheckCircle, Clock, CreditCard, Building, Wallet, Calendar, ExternalLink, QrCode, Printer, Download, MessageSquare, Users, Bell } from 'lucide-react';
+import { Plus, Search, Trash2, Edit2, Contact, Phone, Mail, MapPin, User, ArrowRight, ShieldAlert, Check, Copy, KeyRound, Accessibility, RefreshCw, ArrowLeft, Receipt, CheckCircle, Clock, CreditCard, Building, Wallet, Calendar, ExternalLink, QrCode, Printer, Download, MessageSquare, Users, Bell, Eye } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
+import FullScreenPdfPreview from './FullScreenPdfPreview';
 import { jsPDF } from 'jspdf';
+import { buildInvoicePdfDoc, createPdfPreviewPayload, drawPdfText, getPdfCurrencySymbol, PdfPreviewPayload, safeNum, safeStr, saveOrPreviewPdf, warmLogoCache } from '../utils/pdfExport';
 import { cleanPhoneForWhatsApp, getDefaultPhoneCode } from '../utils/phone';
 import { getBaseAppUrl, copyTextToClipboard, openExternalLink } from '../utils/links';
 
@@ -15,294 +17,63 @@ interface CustomersModuleProps {
 }
 
 export default function CustomersModule({ user, onRefreshStats }: CustomersModuleProps) {
-  const t = translations[user.language];
+  const t = translations[user.language] || translations.en;
   const currencySymbol = user.currency === 'USD' ? '$' : user.currency === 'AED' ? 'AED ' : user.currency === 'PKR' ? 'Rs ' : user.currency === 'SAR' ? 'SAR ' : user.currency === 'EUR' ? '€' : '';
 
-  const generateInvoicePDF = (inv: Invoice, cust: Customer) => {
+  useEffect(() => {
+    if (user.logoUrl) {
+      void warmLogoCache(user.logoUrl);
+    }
+  }, [user.logoUrl]);
+
+  const [fullScreenPdfState, setFullScreenPdfState] = useState<{
+    invoice: Invoice;
+    customer?: Customer;
+    payload: PdfPreviewPayload;
+  } | null>(null);
+
+  const openFullScreenPdfPreview = (inv: Invoice, cust?: Customer) => {
     try {
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'a4',
+      const doc = buildInvoicePdfDoc({
+        invoice: inv,
+        tenant: user,
+        customer: cust,
+        showLogo: true,
+        footerLeft: 'Page 1 | Invoice generated via secure ledger hub.',
+        footerRight: 'Processed with the merchant registry console.',
       });
-
-      const symbol = currencySymbol || '';
-      const primaryColor = [79, 70, 229]; // Indigo
-      const darkNeutral = [30, 41, 59];  // Slate 800
-      const lightNeutral = [241, 245, 249]; // Slate 100
-      const grayText = [100, 116, 139];   // Slate 500
-
-      const drawDivider = (y: number) => {
-        doc.setDrawColor(226, 232, 240);
-        doc.setLineWidth(0.3);
-        doc.line(15, y, 195, y);
-      };
-
-      // Top band branding strip
-      doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.rect(0, 0, 210, 10, 'F');
-
-      // Company Name header & Meta details
-      let compName = (user.companyName || 'Business Name').toUpperCase();
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(16);
-      doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      const compLines = doc.splitTextToSize(compName, 115);
-      doc.text(compLines[0] + (compLines.length > 1 ? '...' : ''), 15, 25);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      
-      const addressLine = `${user.address || 'Company Administrative Address'}`;
-      const addrLines = doc.splitTextToSize(addressLine, 115);
-      doc.text(addrLines[0] + (addrLines.length > 1 ? '...' : ''), 15, 31);
-
-      const contactLine = `Phone: ${user.phone || 'Phone Contact'} | Email: ${user.email || ''}`;
-      const contactLines = doc.splitTextToSize(contactLine, 115);
-      doc.text(contactLines[0] + (contactLines.length > 1 ? '...' : ''), 15, 36);
-
-      if (user.taxNumber) {
-        doc.setFont('Helvetica', 'bold');
-        doc.text(`TRN / Tax Ref: ${user.taxNumber}`, 15, 41);
-      }
-
-      // Invoice Header Info Right Column
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(18);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('TAX INVOICE', 195, 25, { align: 'right' });
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text(`Invoice No: ${inv.invoiceNumber}`, 195, 31, { align: 'right' });
-      doc.text(`Date: ${inv.date}`, 195, 36, { align: 'right' });
-      if (inv.dueDate) {
-        doc.text(`Due Date: ${inv.dueDate}`, 195, 41, { align: 'right' });
-      }
-
-      drawDivider(48);
-
-      // Billed To & Status
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('BILLED TO', 15, 56);
-
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      const billedName = cust ? cust.name : inv.customerName;
-      const billedLines = doc.splitTextToSize(billedName, 120);
-      doc.text(billedLines[0] + (billedLines.length > 1 ? '...' : ''), 15, 62);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      let yOffset = 67;
-      if (cust) {
-        if (cust.phone) {
-          const pLine = doc.splitTextToSize(`Phone: ${cust.phone}`, 120);
-          doc.text(pLine[0] + (pLine.length > 1 ? '...' : ''), 15, yOffset);
-          yOffset += 5;
+      const payload = createPdfPreviewPayload(doc, `Invoice_${inv.invoiceNumber || inv.id || 'Document'}.pdf`);
+      setFullScreenPdfState(prev => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
         }
-        if (cust.email) {
-          const eLine = doc.splitTextToSize(`Email: ${cust.email}`, 120);
-          doc.text(eLine[0] + (eLine.length > 1 ? '...' : ''), 15, yOffset);
-          yOffset += 5;
-        }
-        if (cust.address) {
-          const aLines = doc.splitTextToSize(`Address: ${cust.address}`, 120);
-          doc.text(aLines[0] + (aLines.length > 1 ? '...' : ''), 15, yOffset);
-          yOffset += 5;
-        }
-      } else {
-        doc.text('Walk-In / Direct Account Invoice', 15, yOffset);
-      }
-
-      // Status indicator on the right side
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('STATUS', 150, 56);
-      
-      doc.setFontSize(11);
-      const amtPaid = inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0);
-      const balDue = inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total);
-
-      if (inv.status === 'paid') {
-        doc.setTextColor(16, 185, 129); // Green 500
-        doc.text('PAID IN FULL', 150, 62);
-        if (inv.paymentMethod) {
-          doc.setFont('Helvetica', 'normal');
-          doc.setFontSize(8);
-          doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-          doc.text(`Via: ${inv.paymentMethod.toUpperCase()}`, 150, 67);
-        }
-      } else if (amtPaid > 0) {
-        doc.setTextColor(245, 158, 11); // Amber / Orange 500
-        doc.text('PARTIALLY PAID', 150, 62);
-        doc.setFont('Helvetica', 'normal');
-        doc.setFontSize(8);
-        doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-        doc.text(`Unpaid: ${symbol}${balDue.toFixed(2)}`, 150, 67);
-      } else if (inv.status === 'overdue') {
-        doc.setTextColor(239, 68, 68); // Red 500
-        doc.text('OVERDUE', 150, 62);
-      } else {
-        doc.setTextColor(239, 68, 68); // Red 500
-        doc.text('UNPAID', 150, 62);
-      }
-
-      // Table draw setup
-      let currentY = 88;
-      doc.setFillColor(lightNeutral[0], lightNeutral[1], lightNeutral[2]);
-      doc.rect(15, currentY, 180, 8, 'F');
-      
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(9);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('Description / Particulars', 18, currentY + 5.5);
-      doc.text('Qty', 115, currentY + 5.5, { align: 'right' });
-      doc.text('Unit Price', 150, currentY + 5.5, { align: 'right' });
-      doc.text('Total Amount', 192, currentY + 5.5, { align: 'right' });
-
-      currentY += 8;
-
-      // Draw rows
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      
-      inv.items.forEach((item, index) => {
-        // Wrap name to 85mm
-        const productNameLines = doc.splitTextToSize(item.productName, 85);
-        const rowHeight = Math.max(8, productNameLines.length * 4.5 + 2.5);
-
-        // Check page overflow
-        if (currentY + rowHeight > 270) {
-          doc.addPage();
-          doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-          doc.rect(0, 0, 210, 10, 'F');
-          
-          currentY = 20;
-          doc.setFillColor(lightNeutral[0], lightNeutral[1], lightNeutral[2]);
-          doc.rect(15, currentY, 180, 8, 'F');
-          doc.setFont('Helvetica', 'bold');
-          doc.setFontSize(9);
-          doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-          doc.text('Description / Particulars', 18, currentY + 5.5);
-          doc.text('Qty', 115, currentY + 5.5, { align: 'right' });
-          doc.text('Unit Price', 150, currentY + 5.5, { align: 'right' });
-          doc.text('Total Amount', 192, currentY + 5.5, { align: 'right' });
-          currentY += 8;
-        }
-
-        if (index % 2 === 1) {
-          doc.setFillColor(248, 250, 252);
-          doc.rect(15, currentY, 180, rowHeight, 'F');
-        }
-        
-        doc.setFont('Helvetica', 'bold');
-        doc.setFontSize(9);
-        doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-        doc.text(productNameLines, 18, currentY + 4.5);
-        
-        doc.setFont('Helvetica', 'normal');
-        doc.text(item.quantity.toString(), 115, currentY + 4.5, { align: 'right' });
-        doc.text(`${symbol} ${item.price.toFixed(2)}`, 150, currentY + 4.5, { align: 'right' });
-        doc.setFont('Helvetica', 'bold');
-        doc.text(`${symbol} ${item.total.toFixed(2)}`, 192, currentY + 4.5, { align: 'right' });
-
-        currentY += rowHeight;
+        return { invoice: inv, customer: cust, payload };
       });
+    } catch (err) {
+      console.error('Failed to open full screen PDF preview:', err);
+    }
+  };
 
-      // Force a page break if summary wouldn't fit beautifully
-      if (currentY + 50 > 280) {
-        doc.addPage();
-        doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.rect(0, 0, 210, 10, 'F');
-        currentY = 20;
+  const closeFullScreenPdfPreview = () => {
+    setFullScreenPdfState(prev => {
+      if (prev?.payload.blobUrl) {
+        try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
       }
+      return null;
+    });
+  };
 
-      drawDivider(currentY + 2);
-      currentY += 8;
-
-      // Summary section alignment alongside Notes/Terms
-      const summaryLabelX = 145;
-      const summaryValueX = 192;
-      const startSummaryY = currentY;
-      let tempY = startSummaryY;
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-
-      // Subtotal
-      doc.text('Subtotal:', summaryLabelX, tempY);
-      doc.text(`${symbol} ${inv.subtotal.toFixed(2)}`, summaryValueX, tempY, { align: 'right' });
-      tempY += 5;
-
-      // Tax
-      doc.text(`Tax (${inv.taxRate || user.taxRate || 5}%):`, summaryLabelX, tempY);
-      doc.text(`+ ${symbol} ${inv.taxAmount.toFixed(2)}`, summaryValueX, tempY, { align: 'right' });
-      tempY += 5;
-
-      // Discount if any
-      if (inv.discount > 0) {
-        doc.setTextColor(220, 38, 38);
-        doc.text('Discount:', summaryLabelX, tempY);
-        doc.text(`- ${symbol} ${inv.discount.toFixed(2)}`, summaryValueX, tempY, { align: 'right' });
-        tempY += 5;
-        doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      }
-
-      // Grand Total line
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10.5);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('Total Payable:', summaryLabelX, tempY + 2);
-      doc.text(`${symbol} ${inv.total.toFixed(2)}`, summaryValueX, tempY + 2, { align: 'right' });
-      tempY += 7;
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9.5);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('Amount Paid:', summaryLabelX, tempY);
-      doc.text(`${symbol} ${amtPaid.toFixed(2)}`, summaryValueX, tempY, { align: 'right' });
-      tempY += 5;
-
-      doc.setFont('Helvetica', 'bold');
-      if (inv.status === 'paid') {
-        doc.setTextColor(16, 185, 129); // Green
-      } else {
-        doc.setTextColor(220, 38, 38); // Red
-      }
-      doc.text('Balance Due:', summaryLabelX, tempY);
-      doc.text(`${symbol} ${balDue.toFixed(2)}`, summaryValueX, tempY, { align: 'right' });
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-
-      // Notes / Terms on the Left (aligned to starting Y of the summary with 115mm width limit to ensure zero layout overlap)
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(9.5);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('Notes / Terms:', 15, startSummaryY);
-      
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(8.5);
-      const remarks = inv.notes || user.invoiceNotes || 'Thank you for your business!';
-      const remarksLines = doc.splitTextToSize(remarks, 115);
-      doc.text(remarksLines, 15, startSummaryY + 5);
-
-      // Footer
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(7);
-      doc.setTextColor(148, 163, 184); // Slate 400
-      doc.text(`Page 1 of 1 | Invoice generated via secure ledger hub.`, 15, 285);
-      doc.text(`Processed with the merchant registry console.`, 195, 285, { align: 'right' });
-
-      doc.save(`Invoice_${inv.invoiceNumber}.pdf`);
+  const generateInvoicePDF = (inv: Invoice, cust?: Customer) => {
+    try {
+      const doc = buildInvoicePdfDoc({
+        invoice: inv,
+        tenant: user,
+        customer: cust,
+        showLogo: true,
+        footerLeft: 'Page 1 | Invoice generated via secure ledger hub.',
+        footerRight: 'Processed with the merchant registry console.',
+      });
+      saveOrPreviewPdf(doc, `Invoice_${inv.invoiceNumber || inv.id || 'Document'}.pdf`);
     } catch (err) {
       console.error('Failed to export invoice PDF format:', err);
     }
@@ -313,327 +84,241 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
       const doc = new jsPDF({
         orientation: 'portrait',
         unit: 'mm',
-        format: 'a4',
+        format: 'letter',
       });
 
-      const symbol = user.currency === 'PKR' ? 'Rs ' : user.currency === 'AED' ? 'AED ' : '$';
-      const primaryColor = [79, 70, 229]; // Indigo 600
-      const darkNeutral = [15, 23, 42];   // Slate 900
-      const lightNeutral = [248, 250, 252]; // Slate 50
-      const grayText = [100, 116, 139];   // Slate 500
+      const pageWidth = doc.internal.pageSize.getWidth();
+      const pageHeight = doc.internal.pageSize.getHeight();
+      const marginX = 15;
+      const rightX = pageWidth - marginX;
+      const contentWidth = pageWidth - marginX * 2;
+
+      const symbol = `${getPdfCurrencySymbol(user.currency)} `;
+      const primaryColor: [number, number, number] = [79, 70, 229]; // Indigo 600
+      const darkNeutral: [number, number, number] = [15, 23, 42];   // Slate 900
+      const lightNeutral: [number, number, number] = [248, 250, 252]; // Slate 50
+      const grayText: [number, number, number] = [100, 116, 139];   // Slate 500
 
       const drawDivider = (y: number) => {
         doc.setDrawColor(226, 232, 240);
         doc.setLineWidth(0.3);
-        doc.line(15, y, 195, y);
+        doc.line(marginX, y, rightX, y);
       };
 
-      // Top band branding strip
-      doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.rect(0, 0, 210, 10, 'F');
+      const drawTopBrandBar = (heightMm = 10) => {
+        doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
+        doc.rect(-1, -1, pageWidth + 2, heightMm + 1, 'F');
+      };
+
+      // Top band branding strip (full edge-to-edge width on Letter and A4)
+      drawTopBrandBar(10);
 
       // Company Name header & Meta details
-      let compName = (user.companyName || 'Apex Business Solutions').toUpperCase();
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(20);
-      let compWidth = doc.getTextWidth(compName);
-      if (compWidth > 105) {
-        doc.setFontSize(14);
-        compWidth = doc.getTextWidth(compName);
-        if (compWidth > 105) {
-          const splitComp = doc.splitTextToSize(compName, 105);
-          compName = splitComp[0] + '...';
-        }
-      }
-      doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.text(compName, 15, 25);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      
-      const rawAddress = user.address || 'Administrative Headquarters Registered Address';
-      const addressLines = doc.splitTextToSize(rawAddress, 110);
-      doc.text(addressLines[0] + (addressLines.length > 1 ? '...' : ''), 15, 31);
-      
-      const rawContact = `Phone: ${user.phone || '-'} | Email: ${user.email || '-'}`;
-      const contactLines = doc.splitTextToSize(rawContact, 110);
-      doc.text(contactLines[0] + (contactLines.length > 1 ? '...' : ''), 15, 36);
-
+      const compName = safeStr(user.companyName, 'Business Solutions').toUpperCase();
+      drawPdfText(doc, compName, marginX, 25, { fontSize: 16, fontStyle: 'bold', color: primaryColor, maxWidthMm: 100 });
+      drawPdfText(doc, safeStr(user.address, 'Administrative Headquarters'), marginX, 31, { fontSize: 9, color: grayText, maxWidthMm: 105 });
+      drawPdfText(doc, `Phone: ${safeStr(user.phone, '-')} | Email: ${safeStr(user.email, '-')}`, marginX, 36, { fontSize: 9, color: grayText, maxWidthMm: 105 });
       if (user.taxNumber) {
-        doc.setFont('Helvetica', 'bold');
-        doc.text(`TRN / Tax Ref ID: ${user.taxNumber}`, 15, 41);
+        drawPdfText(doc, `TRN / Tax Ref ID: ${user.taxNumber}`, marginX, 41, { fontSize: 9, fontStyle: 'bold', color: primaryColor });
       }
 
       // Statement Header Info Right Column
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(15);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('CUSTOMER LEDGER STATEMENT', 195, 25, { align: 'right' });
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text(`Run Date: ${new Date().toISOString().split('T')[0]}`, 195, 31, { align: 'right' });
-      doc.text(`Account Code: ${cust.id}`, 195, 36, { align: 'right' });
+      drawPdfText(doc, 'CUSTOMER LEDGER STATEMENT', rightX, 25, { fontSize: 14, fontStyle: 'bold', color: darkNeutral, align: 'right' });
+      drawPdfText(doc, `Run Date: ${new Date().toISOString().split('T')[0]}`, rightX, 31, { fontSize: 9, color: grayText, align: 'right' });
+      drawPdfText(doc, `Account Code: ${safeStr(cust.id)}`, rightX, 36, { fontSize: 9, color: grayText, align: 'right' });
 
       drawDivider(48);
 
       // Billed To Column
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('STATEMENT ISSUED FOR (CLIENT)', 15, 56);
+      drawPdfText(doc, 'STATEMENT ISSUED FOR (CLIENT)', marginX, 56, { fontSize: 10, fontStyle: 'bold', color: grayText });
+      drawPdfText(doc, safeStr(cust.name, 'Customer'), marginX, 62, { fontSize: 12, fontStyle: 'bold', color: darkNeutral, maxWidthMm: 100 });
 
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(12);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      const custNameLines = doc.splitTextToSize(cust.name, 100);
-      doc.text(custNameLines[0] + (custNameLines.length > 1 ? '...' : ''), 15, 62);
-
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(9);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
       let yOffset = 67;
       if (cust.phone) {
-        const phoneLines = doc.splitTextToSize(`Phone: ${cust.phone}`, 100);
-        doc.text(phoneLines[0] + (phoneLines.length > 1 ? '...' : ''), 15, yOffset);
+        drawPdfText(doc, `Phone: ${cust.phone}`, marginX, yOffset, { fontSize: 9, color: grayText, maxWidthMm: 100 });
         yOffset += 5;
       }
       if (cust.email) {
-        const emailLines = doc.splitTextToSize(`Email: ${cust.email}`, 100);
-        doc.text(emailLines[0] + (emailLines.length > 1 ? '...' : ''), 15, yOffset);
+        drawPdfText(doc, `Email: ${cust.email}`, marginX, yOffset, { fontSize: 9, color: grayText, maxWidthMm: 100 });
         yOffset += 5;
       }
       if (cust.address) {
-        const addrLines = doc.splitTextToSize(`Address: ${cust.address}`, 100);
-        doc.text(addrLines, 15, yOffset);
-        yOffset += addrLines.length * 4.5;
+        drawPdfText(doc, `Address: ${cust.address}`, marginX, yOffset, { fontSize: 9, color: grayText, maxWidthMm: 100 });
+        yOffset += 5;
       }
 
       // Outstanding Box on the Right Section
+      const boxW = 72;
+      const boxX = rightX - boxW;
       doc.setFillColor(lightNeutral[0], lightNeutral[1], lightNeutral[2]);
-      doc.rect(125, 52, 70, 24, 'F');
+      doc.rect(boxX, 52, boxW, 24, 'F');
       
-      const totalDebits = timeline.reduce((sum, item) => sum + item.debit, 0);
-      const totalCredits = timeline.reduce((sum, item) => sum + item.credit, 0);
+      const totalDebits = timeline.reduce((sum, item) => sum + safeNum(item.debit), 0);
+      const totalCredits = timeline.reduce((sum, item) => sum + safeNum(item.credit), 0);
       const finalBal = totalDebits - totalCredits;
 
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(8);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('NET RECONCILED OUTSTANDING', 129, 58);
-      
-      doc.setFontSize(14);
-      if (finalBal > 0) {
-        doc.setTextColor(190, 24, 74); // Rose-700 Red
-      } else {
-        doc.setTextColor(5, 150, 105); // Emerald-600 Green
-      }
-      doc.text(`${symbol}${finalBal.toFixed(2)}`, 129, 66);
-      
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(7.5);
-      doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-      doc.text('Net Balance Receivable / Due', 129, 71);
+      drawPdfText(doc, 'NET RECONCILED OUTSTANDING', boxX + 4, 58, { fontSize: 8, fontStyle: 'bold', color: grayText });
+      drawPdfText(doc, `${symbol}${finalBal.toFixed(2)}`, boxX + 4, 66, {
+        fontSize: 14,
+        fontStyle: 'bold',
+        color: finalBal > 0 ? [190, 24, 74] : [5, 150, 105],
+      });
+      drawPdfText(doc, 'Net Balance Receivable / Due', boxX + 4, 71, { fontSize: 7.5, color: grayText });
 
-      // Stats Summary Box bar - Dynamically compute positions to avoid overlap or border overflow
-      let currentY = 88;
+      // Stats Summary Box bar
+      let currentY = Math.max(88, yOffset + 6);
       doc.setFillColor(241, 245, 249);
-      doc.rect(15, currentY, 180, 12, 'F');
+      doc.rect(marginX, currentY, contentWidth, 12, 'F');
       
       doc.setFont('Helvetica', 'bold');
       doc.setFontSize(8.5);
       doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      
-      doc.text('Total Purchases (Debits):', 18, currentY + 7.5);
+      doc.text('Total Purchases (Debits):', marginX + 3, currentY + 7.5);
       const label1Width = doc.getTextWidth('Total Purchases (Debits):');
       doc.setFont('Helvetica', 'normal');
-      doc.text(`${symbol}${totalDebits.toFixed(2)}`, 18 + label1Width + 3, currentY + 7.5);
+      doc.text(`${symbol}${totalDebits.toFixed(2)}`, marginX + 3 + label1Width + 3, currentY + 7.5);
 
       doc.setFont('Helvetica', 'bold');
-      doc.text('Total Payments Received (Credits):', 105, currentY + 7.5);
+      doc.text('Total Payments Received (Credits):', marginX + 92, currentY + 7.5);
       const label2Width = doc.getTextWidth('Total Payments Received (Credits):');
       doc.setFont('Helvetica', 'normal');
-      doc.text(`${symbol}${totalCredits.toFixed(2)}`, 105 + label2Width + 3, currentY + 7.5);
+      doc.text(`${symbol}${totalCredits.toFixed(2)}`, marginX + 92 + label2Width + 3, currentY + 7.5);
 
       currentY += 18;
 
-      // Table draw setup
-      doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.rect(15, currentY, 180, 8, 'F');
-      
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(9);
-      doc.setTextColor(255, 255, 255);
-      doc.text('Date', 18, currentY + 5.5);
-      doc.text('Transaction / Voucher Details', 42, currentY + 5.5);
-      doc.text('Debit (+)', 115, currentY + 5.5, { align: 'right' });
-      doc.text('Credit (-)', 150, currentY + 5.5, { align: 'right' });
-      doc.text('Balance Due', 192, currentY + 5.5, { align: 'right' });
+      const colDebitX = pageWidth - 96;
+      const colCreditX = pageWidth - 60;
+      const colBalX = rightX - 3;
 
+      // Table draw setup
+      const drawLedgerHeader = (y: number) => {
+        doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
+        doc.rect(marginX, y, contentWidth, 8, 'F');
+        drawPdfText(doc, 'Date', marginX + 3, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255] });
+        drawPdfText(doc, 'Transaction / Voucher Details', marginX + 27, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255] });
+        drawPdfText(doc, 'Debit (+)', colDebitX, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255], align: 'right' });
+        drawPdfText(doc, 'Credit (-)', colCreditX, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255], align: 'right' });
+        drawPdfText(doc, 'Balance Due', colBalX, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255], align: 'right' });
+      };
+
+      drawLedgerHeader(currentY);
       currentY += 8;
 
-      // Draw chronological ledger rows
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(8);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      
       timeline.forEach((item, index) => {
-        if (index % 2 === 1) {
-          doc.setFillColor(248, 250, 252); // slate-50
-          doc.rect(15, currentY, 180, 8, 'F');
-        }
-        
-        doc.setFont('Helvetica', 'normal');
-        doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-        doc.text(item.date, 18, currentY + 5.5);
-
-        // Safely split / wrap/ truncate description inside 65mm column width to prevent column overlapping
-        const rDescLines = doc.splitTextToSize(item.description, 65);
-        let displayDesc = rDescLines[0];
-        if (rDescLines.length > 1) {
-          displayDesc = displayDesc.substring(0, Math.max(5, displayDesc.length - 3)) + '...';
-        }
-        doc.text(displayDesc, 42, currentY + 5.5);
-
-        // Debit
-        if (item.debit > 0) {
-          doc.setFont('Helvetica', 'bold');
-          doc.text(`+${symbol}${item.debit.toFixed(2)}`, 115, currentY + 5.5, { align: 'right' });
-        } else {
-          doc.setFont('Helvetica', 'normal');
-          doc.text('-', 115, currentY + 5.5, { align: 'right' });
-        }
-
-        // Credit
-        if (item.credit > 0) {
-          doc.setFont('Helvetica', 'bold');
-          doc.setTextColor(16, 185, 129); // Green text
-          doc.text(`-${symbol}${item.credit.toFixed(2)}`, 150, currentY + 5.5, { align: 'right' });
-          doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-        } else {
-          doc.setFont('Helvetica', 'normal');
-          doc.text('-', 150, currentY + 5.5, { align: 'right' });
-        }
-
-        // Running balance
-        doc.setFont('Helvetica', 'bold');
-        doc.text(`${symbol}${item.runningBalance.toFixed(2)}`, 192, currentY + 5.5, { align: 'right' });
-
-        currentY += 8;
-
-        // Check page overflow
-        if (currentY > 265) {
+        if (currentY > pageHeight - 28) {
           doc.addPage();
-          currentY = 20;
-          
-          doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-          doc.rect(15, currentY, 180, 8, 'F');
-          
-          doc.setFont('Helvetica', 'bold');
-          doc.setFontSize(9);
-          doc.setTextColor(255, 255, 255);
-          doc.text('Date', 18, currentY + 5.5);
-          doc.text('Transaction / Voucher Details', 42, currentY + 5.5);
-          doc.text('Debit (+)', 115, currentY + 5.5, { align: 'right' });
-          doc.text('Credit (-)', 150, currentY + 5.5, { align: 'right' });
-          doc.text('Balance Due', 192, currentY + 5.5, { align: 'right' });
+          drawTopBrandBar(6);
+          currentY = 18;
+          drawLedgerHeader(currentY);
           currentY += 8;
         }
+
+        if (index % 2 === 1) {
+          doc.setFillColor(248, 250, 252);
+          doc.rect(marginX, currentY, contentWidth, 8, 'F');
+        }
+
+        drawPdfText(doc, safeStr(item.date, '-'), marginX + 3, currentY + 5.5, { fontSize: 8, color: darkNeutral });
+        drawPdfText(doc, safeStr(item.description, 'Entry'), marginX + 27, currentY + 5.5, { fontSize: 8, color: darkNeutral, maxWidthMm: 62 });
+
+        const debitAmt = safeNum(item.debit);
+        const creditAmt = safeNum(item.credit);
+        const runBal = safeNum(item.runningBalance);
+
+        if (debitAmt > 0) {
+          drawPdfText(doc, `+${symbol}${debitAmt.toFixed(2)}`, colDebitX, currentY + 5.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
+        } else {
+          drawPdfText(doc, '-', colDebitX, currentY + 5.5, { fontSize: 8, color: darkNeutral, align: 'right' });
+        }
+
+        if (creditAmt > 0) {
+          drawPdfText(doc, `-${symbol}${creditAmt.toFixed(2)}`, colCreditX, currentY + 5.5, { fontSize: 8, fontStyle: 'bold', color: [16, 185, 129], align: 'right' });
+        } else {
+          drawPdfText(doc, '-', colCreditX, currentY + 5.5, { fontSize: 8, color: darkNeutral, align: 'right' });
+        }
+
+        drawPdfText(doc, `${symbol}${runBal.toFixed(2)}`, colBalX, currentY + 5.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
+        currentY += 8;
       });
 
       // SECTION: PRODUCT-WISE STOCK RETURNED DETAILS SUMMARY
       const returnRecords = timeline.filter(t => t.type === 'stock_return');
       if (returnRecords.length > 0) {
         currentY += 10;
-        if (currentY > 230) {
+        if (currentY > pageHeight - 50) {
           doc.addPage();
-          currentY = 20;
+          drawTopBrandBar(6);
+          currentY = 18;
         }
 
-        doc.setFont('Helvetica', 'bold');
-        doc.setFontSize(10);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text('ITEMIZED STOCK RETURNS LOG (RETURNS SUMMARY & VALUES)', 15, currentY);
+        drawPdfText(doc, 'ITEMIZED STOCK RETURNS LOG (RETURNS SUMMARY & VALUES)', marginX, currentY, { fontSize: 10, fontStyle: 'bold', color: primaryColor });
         currentY += 4;
         doc.setDrawColor(200, 200, 200);
-        doc.line(15, currentY, 195, currentY);
+        doc.line(marginX, currentY, rightX, currentY);
         currentY += 4;
 
-        // Aggregate product returns to show product-wise and amount-wise list
         const productReturnedMap: Record<string, { productName: string, totalQty: number, avgPrice: number, totalAmount: number }> = {};
-        
         returnRecords.forEach(r => {
           const rawReturn = r.rawObject as CustomerReturn;
-          rawReturn.items.forEach(item => {
+          (rawReturn?.items || []).forEach(item => {
             const key = item.productId || item.productName;
+            const qty = safeNum(item.quantity, 1);
+            const tot = safeNum(item.total, 0);
             if (productReturnedMap[key]) {
-              productReturnedMap[key].totalQty += item.quantity;
-              productReturnedMap[key].totalAmount += item.total;
-              productReturnedMap[key].avgPrice = productReturnedMap[key].totalAmount / productReturnedMap[key].totalQty;
+              productReturnedMap[key].totalQty += qty;
+              productReturnedMap[key].totalAmount += tot;
+              productReturnedMap[key].avgPrice = productReturnedMap[key].totalQty > 0 ? productReturnedMap[key].totalAmount / productReturnedMap[key].totalQty : 0;
             } else {
               productReturnedMap[key] = {
-                productName: item.productName,
-                totalQty: item.quantity,
-                avgPrice: item.price,
-                totalAmount: item.total
+                productName: safeStr(item.productName, 'Returned Item'),
+                totalQty: qty,
+                avgPrice: safeNum(item.price, 0),
+                totalAmount: tot
               };
             }
           });
         });
 
-        // Draw header
         doc.setFillColor(241, 245, 249);
-        doc.rect(15, currentY, 180, 7, 'F');
-        doc.setFont('Helvetica', 'bold');
-        doc.setFontSize(8);
-        doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-        doc.text('Returned Product Description', 18, currentY + 4.5);
-        doc.text('Quantity Returned', 115, currentY + 4.5, { align: 'right' });
-        doc.text('Refund Rate', 150, currentY + 4.5, { align: 'right' });
-        doc.text('Refund Amount Credited', 192, currentY + 4.5, { align: 'right' });
+        doc.rect(marginX, currentY, contentWidth, 7, 'F');
+        drawPdfText(doc, 'Returned Product Description', marginX + 3, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral });
+        drawPdfText(doc, 'Quantity Returned', colDebitX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
+        drawPdfText(doc, 'Refund Rate', colCreditX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
+        drawPdfText(doc, 'Refund Amount Credited', colBalX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
         currentY += 7;
 
-        // Rows
-        doc.setFont('Helvetica', 'normal');
-        doc.setFontSize(8);
         Object.values(productReturnedMap).forEach((p, idx) => {
+          if (currentY > pageHeight - 24) {
+            doc.addPage();
+            drawTopBrandBar(6);
+            currentY = 18;
+          }
           if (idx % 2 === 1) {
             doc.setFillColor(248, 250, 252);
-            doc.rect(15, currentY, 180, 6, 'F');
+            doc.rect(marginX, currentY, contentWidth, 6, 'F');
           }
-          // Safely wrap/split long returned product descriptions to 85mm to avoid overlap
-          const pNameLines = doc.splitTextToSize(p.productName, 85);
-          let displayPName = pNameLines[0];
-          if (pNameLines.length > 1) {
-            displayPName = displayPName.substring(0, Math.max(5, displayPName.length - 3)) + '...';
-          }
-          doc.text(displayPName, 18, currentY + 4.5);
-          doc.text(p.totalQty.toString(), 115, currentY + 4.5, { align: 'right' });
-          doc.text(`${symbol}${p.avgPrice.toFixed(2)}`, 150, currentY + 4.5, { align: 'right' });
-          doc.setFont('Helvetica', 'bold');
-          doc.text(`${symbol}${p.totalAmount.toFixed(2)}`, 192, currentY + 4.5, { align: 'right' });
-          doc.setFont('Helvetica', 'normal');
+          drawPdfText(doc, p.productName, marginX + 3, currentY + 4.5, { fontSize: 8, color: darkNeutral, maxWidthMm: 82 });
+          drawPdfText(doc, String(p.totalQty), colDebitX, currentY + 4.5, { fontSize: 8, color: darkNeutral, align: 'right' });
+          drawPdfText(doc, `${symbol}${p.avgPrice.toFixed(2)}`, colCreditX, currentY + 4.5, { fontSize: 8, color: darkNeutral, align: 'right' });
+          drawPdfText(doc, `${symbol}${p.totalAmount.toFixed(2)}`, colBalX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
           currentY += 6;
         });
 
         drawDivider(currentY + 2);
       }
 
-      doc.setFont('Helvetica', 'normal');
-      doc.setFontSize(7.5);
-      doc.setTextColor(148, 163, 184); // Slate 400
-      doc.text(`Official accounts ledger statement file. Compiled programmatically.`, 15, 285);
-      doc.text(`Page 1 of 1 | ${user.companyName}`, 195, 285, { align: 'right' });
+      const footerY = pageHeight - 11;
+      drawPdfText(doc, 'Official accounts ledger statement file. Compiled programmatically.', marginX, footerY, { fontSize: 7.5, color: [148, 163, 184] });
+      drawPdfText(doc, `Page 1 | ${safeStr(user.companyName)}`, rightX, footerY, { fontSize: 7.5, color: [148, 163, 184], align: 'right' });
 
-      doc.save(`Statement_${cust.name.replace(/\s+/g, '_')}.pdf`);
+      saveOrPreviewPdf(doc, `Statement_${safeStr(cust.name, 'Customer').replace(/\s+/g, '_')}.pdf`, false);
     } catch (err) {
       console.error('Failed to export statement PDF:', err);
     }
   };
 
   const shareOnWhatsApp = (inv: Invoice, cust: Customer) => {
+    const isNormal = inv.status === 'normal';
     const statusStr = inv.status === 'paid' ? 'PAID' : 'UNPAID';
     const amtPaid = inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0);
     const balDue = inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total);
@@ -646,15 +331,22 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
     // Construct the secure client registration and lookup email linkage link:
     const portalUrl = `${getBaseAppUrl()}?customerEmail=${encodeURIComponent(cust.email || '')}&customerPhone=${encodeURIComponent(cust.phone || '')}&invoiceId=${inv.id}`;
 
-    const text = `Hello! Here is your invoice from *${company}*:\n\n` +
-                 `*Invoice Number*: ${inv.invoiceNumber}\n` +
-                 `*Date*: ${inv.date}\n` +
-                 `*Due Date*: ${inv.dueDate || 'N/A'}\n` +
-                 `*Total Amount*: ${currencySymbol}${inv.total.toFixed(2)}\n` +
-                 `*Amount Paid*: ${currencySymbol}${amtPaid.toFixed(2)}\n` +
-                 `*Remaining Balance*: ${currencySymbol}${balDue.toFixed(2)}\n` +
-                 `*Status*: *${statusStr}*\n\n` +
-                 `You can view the full secure invoice online here:\n${portalUrl}`;
+    const text = isNormal
+      ? `Hello! Here is your invoice from *${company}*:\n\n` +
+        `*Invoice Number*: ${inv.invoiceNumber}\n` +
+        `*Date*: ${inv.date}\n` +
+        (inv.dueDate ? `*Due Date*: ${inv.dueDate}\n` : '') +
+        `*Total Amount*: ${currencySymbol}${inv.total.toFixed(2)}\n\n` +
+        `You can view the full secure invoice online here:\n${portalUrl}`
+      : `Hello! Here is your invoice from *${company}*:\n\n` +
+        `*Invoice Number*: ${inv.invoiceNumber}\n` +
+        `*Date*: ${inv.date}\n` +
+        `*Due Date*: ${inv.dueDate || 'N/A'}\n` +
+        `*Total Amount*: ${currencySymbol}${inv.total.toFixed(2)}\n` +
+        `*Amount Paid*: ${currencySymbol}${amtPaid.toFixed(2)}\n` +
+        `*Remaining Balance*: ${currencySymbol}${balDue.toFixed(2)}\n` +
+        `*Status*: *${statusStr}*\n\n` +
+        `You can view the full secure invoice online here:\n${portalUrl}`;
 
     const waUrl = cleanedNum 
       ? `https://api.whatsapp.com/send?phone=${cleanedNum}&text=${encodeURIComponent(text)}`
@@ -673,8 +365,10 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
   const [viewTab, setViewTab] = useState<'directory' | 'dues'>('directory');
   const [isTemplateEditorOpen, setIsTemplateEditorOpen] = useState(false);
   const [defaultTemplate, setDefaultTemplate] = useState<string>(() => {
-    const saved = localStorage.getItem(`reminderTemplate_${user.id}`);
-    if (saved) return saved;
+    try {
+      const saved = localStorage.getItem(`reminderTemplate_${user.id}`);
+      if (saved) return saved;
+    } catch {}
     return `Hello *{customer_name}*!\n\nHere is a friendly reminder regarding your outstanding account balance with *{company_name}*:\n\n*Outstanding Balance:* {outstanding_balance}\n*Pending Invoices:* {invoices_list}\n\nPlease click on the secure link below to view your real-time statement, invoice history, and pay online inside your portal:\n{portal_link}\n\nThank you for your valued business!\n*{company_name}*`;
   });
   const [expandedCustomerId, setExpandedCustomerId] = useState<string | null>(null);
@@ -682,12 +376,12 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
 
   // Live outstanding customer dues calculations
   const allInvoices = getInvoices(user.id);
-  const unpaidInvoicesAll = allInvoices.filter(inv => inv.status === 'unpaid' || inv.status === 'overdue' || (inv.balanceDue !== undefined && inv.balanceDue > 0));
+  const unpaidInvoicesAll = allInvoices.filter(inv => inv.status !== 'normal' && (inv.status === 'unpaid' || inv.status === 'overdue' || (inv.balanceDue !== undefined && inv.balanceDue > 0)));
 
   const customersWithDues = customers.map(cust => {
     const custInvoices = unpaidInvoicesAll.filter(inv => inv.customerId === cust.id);
     const totalDues = custInvoices.reduce((sum, inv) => {
-      const dueVal = inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total);
+      const dueVal = inv.status === 'normal' ? 0 : (inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total));
       return sum + dueVal;
     }, 0);
     return {
@@ -746,6 +440,7 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
   const handleRefresh = () => {
     const list = getCustomers(user.id);
     setCustomers(list);
+    setSelectedAccessCust(prev => (prev ? list.find(c => c.id === prev.id) || prev : null));
     onRefreshStats();
   };
 
@@ -867,9 +562,9 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
       return sum + paidVal;
     }, 0);
     
-    const unpaidInvoices = profileInvoices.filter(inv => inv.status === 'unpaid' || inv.status === 'overdue' || (inv.balanceDue !== undefined && inv.balanceDue > 0));
+    const unpaidInvoices = profileInvoices.filter(inv => inv.status !== 'normal' && (inv.status === 'unpaid' || inv.status === 'overdue' || (inv.balanceDue !== undefined && inv.balanceDue > 0)));
     const totalUnpaidSum = profileInvoices.reduce((sum, inv) => {
-      const dueVal = inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total);
+      const dueVal = inv.status === 'normal' ? 0 : (inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total));
       return sum + dueVal;
     }, 0);
 
@@ -898,8 +593,9 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
       rawObject: any;
     }> = [];
 
-    // Add Sales Invoices as debit entries (customer owes this money)
+    // Add Sales Invoices as debit entries (customer owes this money; skip 'normal' invoices without payment tracking)
     profileInvoices.forEach(inv => {
+      if (inv.status === 'normal') return;
       ledgerTimeline.push({
         id: `inv-${inv.id}`,
         date: inv.date,
@@ -1876,17 +1572,21 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                               </td>
 
                               <td className="py-3 px-4 text-right font-mono text-emerald-400 font-bold">
-                                {currencySymbol}{(inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0)).toFixed(2)}
+                                {inv.status === 'normal' ? '-' : `${currencySymbol}${(inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0)).toFixed(2)}`}
                               </td>
 
                               <td className="py-3 px-4 text-right font-mono text-rose-400 font-bold">
-                                {currencySymbol}{(inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total)).toFixed(2)}
+                                {inv.status === 'normal' ? '-' : `${currencySymbol}${(inv.balanceDue !== undefined ? inv.balanceDue : (inv.status === 'paid' ? 0 : inv.total)).toFixed(2)}`}
                               </td>
 
                               <td className="py-3 px-4 text-center">
                                 {inv.status === 'paid' ? (
                                   <span className="px-2 py-0.5 bg-emerald-950 text-emerald-400 text-[9px] font-black uppercase rounded border border-emerald-900/50">
                                     PAID
+                                  </span>
+                                ) : inv.status === 'normal' ? (
+                                  <span className="px-2 py-0.5 bg-indigo-950 text-indigo-300 text-[9px] font-black uppercase rounded border border-indigo-800/50">
+                                    NORMAL
                                   </span>
                                 ) : inv.status === 'overdue' ? (
                                   <span className="px-2 py-0.5 bg-rose-950 text-rose-400 text-[9px] font-black uppercase rounded border border-rose-900/50 animate-pulse">
@@ -1911,6 +1611,17 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                                   >
                                     <ExternalLink className="w-3 h-3" />
                                     <span>View</span>
+                                  </button>
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openFullScreenPdfPreview(inv, profileCust!);
+                                    }}
+                                    className="p-1 px-2.5 bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 rounded-lg cursor-pointer transition flex items-center gap-1 text-[10px] font-bold"
+                                    title="Full Screen PDF Preview"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Preview</span>
                                   </button>
                                   <button
                                     onClick={(e) => {
@@ -1969,10 +1680,17 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
               >
                 
                 {/* Close Overlay & Print commands */}
-                <div className="absolute top-4 right-4 flex items-center gap-2 no-print">
+                <div className="absolute top-4 right-4 flex items-center gap-2 no-print flex-wrap">
+                  <button
+                    onClick={() => openFullScreenPdfPreview(quickInvoiceView, profileCust!)}
+                    className="p-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold text-[11px] uppercase transition cursor-pointer flex items-center gap-1 shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    PDF Preview
+                  </button>
                   <button
                     onClick={() => generateInvoicePDF(quickInvoiceView, profileCust!)}
-                    className="p-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold text-[11px] uppercase transition cursor-pointer flex items-center gap-1 shrink-0"
+                    className="p-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-white rounded-lg font-bold text-[11px] uppercase transition cursor-pointer flex items-center gap-1 shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
                     PDF Download
@@ -2034,14 +1752,18 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                     </div>
                     <div className="sm:col-span-5 print:col-span-5 sm:text-right print:text-right min-w-0">
                       <h1 className="text-lg sm:text-xl font-black text-indigo-950 uppercase">
-                        {user.language === 'ar' ? 'فاتورة ضريبية مبسطة' : user.language === 'ur' ? 'ٹیکس انوائس' : 'TAX INVOICE'}
+                        {Number(quickInvoiceView.taxAmount || 0) > 0
+                          ? (user.language === 'ar' ? 'فاتورة ضريبية مبسطة' : user.language === 'ur' ? 'ٹیکس انوائس' : 'TAX INVOICE')
+                          : (user.language === 'ar' ? 'فاتورة' : user.language === 'ur' ? 'انوائس' : 'INVOICE')}
                       </h1>
                       <p className="font-mono font-black text-sm sm:text-base text-slate-950 mt-1">{quickInvoiceView.invoiceNumber}</p>
                       
                       <div className="mt-3 sm:mt-4 space-y-1 text-slate-500 text-[11px]">
                         <p>Date: <strong className="text-slate-800 font-mono">{quickInvoiceView.date}</strong></p>
-                        <p>Due Date: <strong className="text-slate-800 font-mono">{quickInvoiceView.dueDate}</strong></p>
-                        <p>Status: <strong className="uppercase font-extrabold text-emerald-600">{quickInvoiceView.status}</strong></p>
+                        {quickInvoiceView.dueDate && <p>Due Date: <strong className="text-slate-800 font-mono">{quickInvoiceView.dueDate}</strong></p>}
+                        {quickInvoiceView.status !== 'normal' && (
+                          <p>Status: <strong className="uppercase font-extrabold text-emerald-600">{quickInvoiceView.status}</strong></p>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -2069,7 +1791,9 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                           <th className="py-2 px-2 sm:px-3 w-[45%] sm:w-[45%] print:w-[45%]">Description / البيان</th>
                           <th className="py-2 px-2 sm:px-3 text-right w-[20%] sm:w-[18%] print:w-[18%]">Price / السعر</th>
                           <th className="py-2 px-1.5 sm:px-3 text-center w-[12%] sm:w-[12%] print:w-[12%]">Qty / الكمية</th>
-                          <th className="py-2 px-1.5 sm:px-3 text-right text-indigo-900 w-[11%] sm:w-[11%] print:w-[11%]">Tax (%)</th>
+                          {Number(quickInvoiceView.taxAmount || 0) > 0 && (
+                            <th className="py-2 px-1.5 sm:px-3 text-right text-indigo-900 w-[11%] sm:w-[11%] print:w-[11%]">Tax (%)</th>
+                          )}
                           <th className="py-2 px-2 sm:px-3 text-right w-[20%] sm:w-[18%] print:w-[18%]">Total Net / المجموع</th>
                         </tr>
                       </thead>
@@ -2082,7 +1806,9 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                             </td>
                             <td className="py-2 px-2 sm:px-3 text-right font-mono text-slate-900 whitespace-nowrap">{currencySymbol}{item.price.toFixed(2)}</td>
                             <td className="py-2 px-1.5 sm:px-3 text-center font-mono text-slate-900 whitespace-nowrap">{item.quantity}</td>
-                            <td className="py-2 px-1.5 sm:px-3 text-right font-mono text-slate-500 whitespace-nowrap">{quickInvoiceView.taxRate || user.taxRate}%</td>
+                            {Number(quickInvoiceView.taxAmount || 0) > 0 && (
+                              <td className="py-2 px-1.5 sm:px-3 text-right font-mono text-slate-500 whitespace-nowrap">{quickInvoiceView.taxRate ?? user.taxRate ?? 0}%</td>
+                            )}
                             <td className="py-2 px-2 sm:px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">{currencySymbol}{item.total.toFixed(2)}</td>
                           </tr>
                         ))}
@@ -2100,10 +1826,12 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                         <span className="text-slate-500 font-semibold truncate">Subtotal / المجموع الفرعي:</span>
                         <span className="font-mono font-bold shrink-0">{currencySymbol}{quickInvoiceView.subtotal.toFixed(2)}</span>
                       </div>
-                      <div className="flex justify-between items-center gap-2">
-                        <span className="text-slate-500 font-semibold truncate">Tax / قيمة الضريبة ({quickInvoiceView.taxRate || user.taxRate}%):</span>
-                        <span className="font-mono text-slate-700 shrink-0">{currencySymbol}{quickInvoiceView.taxAmount.toFixed(2)}</span>
-                      </div>
+                      {Number(quickInvoiceView.taxAmount || 0) > 0 && (
+                        <div className="flex justify-between items-center gap-2">
+                          <span className="text-slate-500 font-semibold truncate">Tax / قيمة الضريبة ({quickInvoiceView.taxRate ?? user.taxRate ?? 0}%):</span>
+                          <span className="font-mono text-slate-700 shrink-0">{currencySymbol}{quickInvoiceView.taxAmount.toFixed(2)}</span>
+                        </div>
+                      )}
                       {quickInvoiceView.discount > 0 && (
                         <div className="flex justify-between items-center gap-2 text-rose-650">
                           <span className="text-rose-600 font-semibold truncate">Discount / الخصم:</span>
@@ -2114,14 +1842,18 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                         <span className="truncate">Total Payable / إجمالي المبلغ:</span>
                         <span className="font-mono shrink-0">{currencySymbol}{quickInvoiceView.total.toFixed(2)}</span>
                       </div>
-                      <div className="flex justify-between items-center gap-2 text-emerald-600 font-bold text-[11px]">
-                        <span className="truncate">Amount Paid / المبلغ المدفوع:</span>
-                        <span className="font-mono shrink-0">{currencySymbol}{(quickInvoiceView.amountPaid !== undefined ? quickInvoiceView.amountPaid : (quickInvoiceView.status === 'paid' ? quickInvoiceView.total : 0)).toFixed(2)}</span>
-                      </div>
-                      <div className="flex justify-between items-center gap-2 text-rose-600 font-extrabold border-t border-slate-100 pt-1 text-[11px]">
-                        <span className="truncate">Due Balance / المتبقی المستحق:</span>
-                        <span className="font-mono text-sm shrink-0">{currencySymbol}{(quickInvoiceView.balanceDue !== undefined ? quickInvoiceView.balanceDue : (quickInvoiceView.status === 'paid' ? 0 : quickInvoiceView.total)).toFixed(2)}</span>
-                      </div>
+                      {quickInvoiceView.status !== 'normal' && (
+                        <>
+                          <div className="flex justify-between items-center gap-2 text-emerald-600 font-bold text-[11px]">
+                            <span className="truncate">Amount Paid / المبلغ المدفوع:</span>
+                            <span className="font-mono shrink-0">{currencySymbol}{(quickInvoiceView.amountPaid !== undefined ? quickInvoiceView.amountPaid : (quickInvoiceView.status === 'paid' ? quickInvoiceView.total : 0)).toFixed(2)}</span>
+                          </div>
+                          <div className="flex justify-between items-center gap-2 text-rose-600 font-extrabold border-t border-slate-100 pt-1 text-[11px]">
+                            <span className="truncate">Due Balance / المتبقی المستحق:</span>
+                            <span className="font-mono text-sm shrink-0">{currencySymbol}{(quickInvoiceView.balanceDue !== undefined ? quickInvoiceView.balanceDue : (quickInvoiceView.status === 'paid' ? 0 : quickInvoiceView.total)).toFixed(2)}</span>
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -2313,10 +2045,10 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                     onChange={(e) => setPayMethod(e.target.value as any)}
                     className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-white capitalize cursor-pointer"
                   >
-                    <option value="cash">Cash (نقدی)</option>
-                    <option value="bank">Bank Transfer (بینک ٹرانسفر)</option>
-                    <option value="card">Card Payment (کارڈ ادائیگی)</option>
-                    <option value="other">Other (دیگر)</option>
+                    <option value="cash">{t.cash}</option>
+                    <option value="bank">{t.bank}</option>
+                    <option value="card">{t.card}</option>
+                    <option value="other">{t.other}</option>
                   </select>
                 </div>
 
@@ -2837,13 +2569,17 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
         <div className="space-y-6 animate-fade-in">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-slate-900/30 border border-slate-800 p-4 rounded-xl text-xs space-y-1">
-              <span className="text-slate-400 font-extrabold uppercase tracking-wider block text-[10px]">TOTAL OUTSTANDING DUES (کل بقایا جات)</span>
+              <span className="text-slate-400 font-extrabold uppercase tracking-wider block text-[10px]">
+                {user.language === 'ur' ? 'کل بقایا جات' : user.language === 'ar' ? 'إجمالي المستحقات' : 'TOTAL OUTSTANDING DUES'}
+              </span>
               <span className="text-rose-500 font-black text-lg block font-mono">
                 {currencySymbol}{customersWithDues.reduce((sum, item) => sum + item.totalDues, 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
               </span>
             </div>
             <div className="bg-slate-900/30 border border-slate-800 p-4 rounded-xl text-xs space-y-1">
-              <span className="text-slate-400 font-extrabold uppercase tracking-wider block text-[10px]">ACTIVE DEBTORS (قرض دار کسٹمرز)</span>
+              <span className="text-slate-400 font-extrabold uppercase tracking-wider block text-[10px]">
+                {user.language === 'ur' ? 'قرض دار کسٹمرز' : user.language === 'ar' ? 'العملاء المدينون' : 'ACTIVE DEBTORS'}
+              </span>
               <span className="text-indigo-400 font-black text-lg block font-mono">
                 {customersWithDues.length} {customersWithDues.length === 1 ? 'Customer' : 'Customers'}
               </span>
@@ -2870,7 +2606,9 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
               <div className="flex justify-between items-center pb-2 border-b border-slate-900">
                 <span className="text-white font-extrabold text-xs uppercase tracking-wider block flex items-center gap-1.5">
                   <Edit2 className="w-4 h-4 text-indigo-400" />
-                  <span>Configure Default Dues Reminder Text Template (ڈیفالٹ پیغام مرتب کریں)</span>
+                  <span>
+                    {user.language === 'ur' ? 'ڈیفالٹ بقایا یاد دہانی پیغام ترتیب دیں' : 'Configure Default Dues Reminder Text Template'}
+                  </span>
                 </span>
                 <span className="text-[10px] text-slate-500 font-mono">Saved in browser storage</span>
               </div>
@@ -2889,13 +2627,14 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                     <button
                       type="button"
                       onClick={() => {
-                        localStorage.setItem(`reminderTemplate_${user.id}`, defaultTemplate);
-                        alert(user.language === 'ur' ? 'یاد دہانی کا پیغام کامیابی سے سب کے لیے ڈیفالٹ محفوظ کر دیا گیا ہے!' : 'Default template message successfully updated for all debtors!');
+                        try {
+                          localStorage.setItem(`reminderTemplate_${user.id}`, defaultTemplate);
+                        } catch {}
                         setIsTemplateEditorOpen(false);
                       }}
                       className="px-4 py-2 bg-indigo-650 hover:bg-indigo-600 text-white font-black rounded-lg text-[11px] uppercase tracking-wide cursor-pointer shadow transition"
                     >
-                      Save Configuration (محفوظ کریں)
+                      {t.save}
                     </button>
                   </div>
                 </div>
@@ -3025,7 +2764,7 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                                 className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-[10px] rounded-lg transition duration-200 flex items-center justify-center gap-1 cursor-pointer"
                               >
                                 <MessageSquare className="w-3.5 h-3.5" />
-                                <span>WA Send (کسٹم)</span>
+                                <span>{user.language === 'ur' ? 'واٹس ایپ بھیجیں' : 'WA Send'}</span>
                               </button>
                               <button
                                 type="button"
@@ -3033,7 +2772,7 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                                 className="w-full py-2 bg-indigo-650 hover:bg-indigo-600 text-white font-extrabold text-[10px] rounded-lg transition duration-200 flex items-center justify-center gap-1 cursor-pointer"
                               >
                                 <Mail className="w-3.5 h-3.5" />
-                                <span>Email (کسٹم)</span>
+                                <span>{user.language === 'ur' ? 'ای میل بھیجیں' : 'Email'}</span>
                               </button>
                             </div>
                           </div>
@@ -3364,6 +3103,40 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
         message="Are you sure you want to delete this customer account? All history will remain recorded, but you cannot issue new transactions targeting this node. This cannot be undone."
         language={user.language}
       />
+
+      {fullScreenPdfState && (() => {
+        const previewInv = fullScreenPdfState.invoice;
+        const cust = fullScreenPdfState.customer;
+        const balDue = previewInv.status === 'normal'
+          ? 0
+          : (previewInv.balanceDue !== undefined ? previewInv.balanceDue : (previewInv.status === 'paid' ? 0 : previewInv.total));
+        const shareUrl = `${getBaseAppUrl()}/?invoiceId=${previewInv.id}`;
+
+        return (
+          <FullScreenPdfPreview
+            pdfPayload={fullScreenPdfState.payload}
+            title={`Invoice #${previewInv.invoiceNumber}`}
+            subtitle={cust?.name || previewInv.customerName}
+            language={user.language}
+            onBack={closeFullScreenPdfPreview}
+            onDownload={() => generateInvoicePDF(previewInv, cust)}
+            onPrint={quickInvoiceView?.id === previewInv.id ? () => window.print() : undefined}
+            shareContext={{
+              invoiceId: previewInv.id,
+              invoiceNumber: previewInv.invoiceNumber,
+              customerName: cust?.name || previewInv.customerName || 'Customer',
+              customerPhone: cust?.phone || '',
+              customerEmail: cust?.email || '',
+              companyName: user.companyName,
+              currency: user.currency,
+              totalFormatted: `${currencySymbol}${previewInv.total.toFixed(2)}`,
+              balanceFormatted: `${currencySymbol}${balDue.toFixed(2)}`,
+              isNormalInvoice: previewInv.status === 'normal',
+              shareUrl,
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

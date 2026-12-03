@@ -12,12 +12,16 @@ import {
   provisionGuestPassTenant,
   getCustomInviteByToken,
   claimCustomInvite,
-  pullServerSync
+  pullServerSync,
+  pushServerSync,
+  isCustomerAccessExpired,
+  recordTenantLastLogin
 } from '../db';
 import { UserTenant, Language, Currency, Customer, CustomInvite } from '../types';
 import { translations } from '../translations';
 import { loginWithGooglePopup } from '../utils/firebaseAuth';
-import { Briefcase, Key, Mail, Building, Globe, Landmark, Languages, Phone, ArrowRight, UserCheck, ShieldAlert, User, MapPin, Sparkles, Clock, CheckCircle2, Zap, LogIn } from 'lucide-react';
+import { getTenantAccessTimeSummary } from '../utils/accessTime';
+import { Briefcase, Key, Mail, Building, Globe, Landmark, Languages, Phone, ArrowRight, UserCheck, ShieldAlert, ShieldCheck, Send, Lock, Eye, EyeOff, User, MapPin, Sparkles, Clock, CheckCircle2, Zap, LogIn } from 'lucide-react';
 import { motion } from 'motion/react';
 
 interface AuthScreenProps {
@@ -111,13 +115,15 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
   const [companyName, setCompanyName] = useState('');
   const [currency, setCurrency] = useState<Currency>('USD');
   const [lang, setLang] = useState<Language>(() => {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const saved = localStorage.getItem('biz_suite_language') as Language;
-      if (saved && ['en', 'ar', 'ur', 'bn', 'hi'].includes(saved)) {
-        return saved;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const saved = localStorage.getItem('biz_suite_language') as Language;
+        if (saved && ['en', 'ar', 'ur', 'bn', 'hi'].includes(saved)) {
+          return saved;
+        }
       }
-    }
-    return initialLanguage || 'en';
+    } catch {}
+    return initialLanguage && ['en', 'ar', 'ur', 'bn', 'hi'].includes(initialLanguage) ? initialLanguage : 'en';
   });
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -132,26 +138,39 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
       
       if (inviteToken) {
         let inv = getCustomInviteByToken(inviteToken);
-        if (!inv) {
+        if (!inv || inv.status === 'active') {
           try {
-            await pullServerSync();
-            inv = getCustomInviteByToken(inviteToken);
+            await pullServerSync(true);
+            inv = getCustomInviteByToken(inviteToken) || inv;
           } catch (e) {}
         }
 
         if (inv) {
-          if (inv.status === 'active') {
+          const isTimeExpired =
+            !inv.isPermanent &&
+            !!inv.expiresAt &&
+            new Date(inv.expiresAt).getTime() < Date.now();
+          if (inv.status === 'active' && !isTimeExpired) {
             setActiveInvite(inv);
             if (inv.email) setEmail(inv.email);
             if (inv.companyName) setCompanyName(inv.companyName);
             if (inv.phone) setTenantPhone(inv.phone);
             setIsLogin(false);
             setLoginMode('staff');
-          } else if (inv.status === 'expired') {
+          } else if (inv.status === 'used') {
+            setIsLogin(true);
+            setLoginMode('staff');
+            if (inv.email) setEmail(inv.email);
+            setSuccess('✓ This invitation link has already been activated. Please sign in below with your registered email and password.');
+          } else if (inv.status === 'expired' || isTimeExpired) {
             setError('⚠️ This invitation link has EXPIRED. Please contact Super Admin Irfan Saeed for a refreshed link.');
           } else if (inv.status === 'revoked') {
             setError('🚫 This invitation link has been revoked by Super Admin.');
           }
+        } else {
+          setIsLogin(false);
+          setLoginMode('staff');
+          setError('⚠️ Invitation link could not be found or was deleted. You can submit a registration request below for Super Admin approval.');
         }
       } else if (params.get('action') === 'signup' || params.get('signup') === 'true' || params.get('register') === 'true' || params.get('mode') === 'register' || params.get('mode') === 'signup') {
         setIsLogin(false);
@@ -161,14 +180,20 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
     resolveInviteParams();
   }, []);
 
-  // Password Recovery / Forgotten password states
+  // Easy Forgot Password states (Google Verification & Admin Reset Request — no OTP required)
   const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
-  const [recoveredPassword, setRecoveredPassword] = useState('');
+  const [forgotAdminNote, setForgotAdminNote] = useState('');
+  const [forgotGoogleIdToken, setForgotGoogleIdToken] = useState('');
+  const [forgotVerifiedEmail, setForgotVerifiedEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [adminResetSentInfo, setAdminResetSentInfo] = useState('');
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
-  const t = translations[lang];
+  const t = translations[lang] || translations.en;
 
   const handleLanguageSelect = (selected: Language) => {
     setLang(selected);
@@ -178,66 +203,232 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
     } catch (e) {}
   };
 
-  const handleProceedToLogin = (targetEmail: string, targetPass: string, autoSignIn: boolean = false) => {
+  const resetForgotFlow = (closeForgot: boolean = true) => {
+    if (closeForgot) setIsForgotPassword(false);
+    setForgotEmail('');
+    setForgotAdminNote('');
+    setForgotGoogleIdToken('');
+    setForgotVerifiedEmail('');
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setShowNewPassword(false);
+    setForgotLoading(false);
+    setAdminResetSentInfo('');
     setError('');
-    const cleanEmail = targetEmail.trim().toLowerCase();
-    const tenantsList = getTenants();
-    const found = tenantsList.find(t => 
-      t.email.toLowerCase() === cleanEmail && 
-      (t.passwordSha === targetPass || !targetPass)
-    );
+    setSuccess('');
+  };
 
-    if (autoSignIn && found) {
-      if (found.isActive === false) {
+  const getApiEndpoint = (path: string) => {
+    const base = typeof window !== 'undefined' && window.location ? window.location.origin : '';
+    return `${base}${path}`;
+  };
+
+  const handleGoogleVerifyForReset = async () => {
+    setError('');
+    setSuccess('');
+    setAdminResetSentInfo('');
+    setForgotLoading(true);
+    try {
+      const googleUser = await loginWithGooglePopup();
+      await pushServerSync().catch(() => {});
+      await pullServerSync().catch(() => {});
+
+      const matched = getTenants().find(
+        u => u.email.trim().toLowerCase() === googleUser.email.trim().toLowerCase()
+      );
+      if (!matched) {
         setError(
           lang === 'ur'
-            ? '🚫 آپ کا اکاؤنٹ ایڈمن کی طرف سے بلاک / غیر فعال کر دیا گیا ہے۔'
+            ? `❌ اس Google ای میل (${googleUser.email}) پر کوئی بزنس اکاؤنٹ رجسٹرڈ نہیں ہے۔ نیا اکاؤنٹ بنانے کے لیے Sign Up یا Continue with Google استعمال کریں۔`
             : lang === 'ar'
-            ? '🚫 تم حظر حسابك أو إلغاء تنشيطه بواسطة المسؤول.'
+            ? `❌ لا يوجد حساب مسجل لهذا البريد (${googleUser.email}). يمكنك إنشاء حساب جديد عبر التسجيل أو المتابعة باستخدام Google.`
             : lang === 'bn'
-            ? '🚫 আপনার অ্যাকাউন্টটি অ্যাডমিন দ্বারা নিষ্ক্রিয় করা হয়েছে।'
+            ? `❌ এই Google ইমেলে (${googleUser.email}) কোনো অ্যাকাউন্ট নিবন্ধিত নেই।`
             : lang === 'hi'
-            ? '🚫 आपका खाता व्यवस्थापक द्वारा निष्क्रिय कर दिया गया है।'
-            : '🚫 Your account has been blocked or deactivated by Super Admin. Please contact support.'
-        );
-        return;
-      }
-      if (found.isApproved === false && found.email.toLowerCase() !== 'irfanksaeed@gmail.com') {
-        setError(
-          lang === 'ur'
-            ? '⏳ آپ کا اکاؤنٹ ایڈمن منظوری کے منتظر ہے۔'
-            : lang === 'ar'
-            ? '⏳ حسابك قيد انتظار موافقة المسؤول.'
-            : '⏳ Your account is awaiting admin approval.'
+            ? `❌ इस Google ईमेल (${googleUser.email}) पर कोई व्यवसाय खाता पंजीकृत नहीं है।`
+            : `❌ No registered business account was found for ${googleUser.email}. Use Sign Up or Continue with Google to create one.`
         );
         return;
       }
 
-      found.lastLoginTime = new Date().toISOString();
-      const foundIdx = tenantsList.findIndex(t => t.id === found.id);
-      if (foundIdx !== -1) {
-        tenantsList[foundIdx].lastLoginTime = found.lastLoginTime;
-        localStorage.setItem('biz_suite_tenants', JSON.stringify(tenantsList));
-      }
+      setForgotGoogleIdToken(googleUser.idToken);
+      setForgotVerifiedEmail(googleUser.email);
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setSuccess(
+        lang === 'ur'
+          ? `✅ Google تصدیق مکمل (${googleUser.email})! اب نیچے اپنی مرضی کا نیا پاس ورڈ بنائیں۔`
+          : lang === 'ar'
+          ? `✅ تم التحقق عبر Google (${googleUser.email})! قم الآن بإنشاء كلمة المرور الجديدة أدناه.`
+          : lang === 'bn'
+          ? `✅ Google যাচাই সম্পন্ন (${googleUser.email})! এখন নিচে আপনার নতুন পাসওয়ার্ড সেট করুন।`
+          : lang === 'hi'
+          ? `✅ Google सत्यापन पूरा हुआ (${googleUser.email})! अब नीचे अपना नया पासवर्ड बनाएं।`
+          : `✅ Verified via Google (${googleUser.email})! Now enter your new password below.`
+      );
+    } catch (err: any) {
+      setError(err?.message || 'Google verification failed.');
+    } finally {
+      setForgotLoading(false);
+    }
+  };
 
-      logAccess('merchant', found.id, found.companyName, found.email, 'Logged in after password recovery/reset');
-      setActiveUser(found);
-      onAuthSuccess(found);
+  const handleSaveGoogleResetPassword = async () => {
+    setError('');
+    setSuccess('');
+
+    if (!forgotGoogleIdToken) {
+      setError('Please verify with Google first.');
       return;
     }
 
-    // Switch to standard login view with pre-filled credentials
-    setEmail(found ? found.email : targetEmail);
-    setPassword(targetPass || (found ? found.passwordSha : ''));
-    setIsLogin(true);
-    setIsForgotPassword(false);
-    setSuccess(
-      lang === 'ur'
-        ? '✓ لاگ ان کی تفصیلات درج ہو گئیں۔ آگے بڑھنے کے لیے سائن ان پر کلک کریں۔'
-        : lang === 'ar'
-        ? '✓ تم ملء بيانات الدخول تلقائياً. اضغط على تسجيل الدخول للمتابعة.'
-        : '✓ Login credentials pre-filled. Click Sign In to continue.'
-    );
+    if (!newPassword.trim()) {
+      setError(
+        lang === 'ur'
+          ? 'براہ کرم نیا پاس ورڈ درج کریں۔'
+          : lang === 'ar'
+          ? 'يرجى إدخال كلمة المرور الجديدة.'
+          : lang === 'bn'
+          ? 'অনুগ্রহ করে নতুন পাসওয়ার্ড লিখুন।'
+          : lang === 'hi'
+          ? 'कृपया नया पासवर्ड दर्ज करें।'
+          : 'Please enter your new password.'
+      );
+      return;
+    }
+
+    if (newPassword !== confirmNewPassword) {
+      setError(
+        lang === 'ur'
+          ? 'دونوں پاس ورڈ آپس میں میل نہیں کھاتے۔ براہ کرم ایک جیسا پاس ورڈ لکھیں۔'
+          : lang === 'ar'
+          ? 'كلمتا المرور غير متطابقتين. يرجى التأكد من التطابق.'
+          : lang === 'bn'
+          ? 'উভয় পাসওয়ার্ড মিলছে না। অনুগ্রহ করে একই পাসওয়ার্ড দিন।'
+          : lang === 'hi'
+          ? 'दोनों पासवर्ड मेल नहीं खाते। कृपया एक जैसा पासवर्ड दर्ज करें।'
+          : 'Passwords do not match. Please enter the same password twice.'
+      );
+      return;
+    }
+
+    setForgotLoading(true);
+    try {
+      await pushServerSync().catch(() => {});
+      const res = await fetch(getApiEndpoint('/api/auth/forgot-password/google-reset'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idToken: forgotGoogleIdToken,
+          newPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        if (data?.code === 'GOOGLE_TOKEN_INVALID') {
+          setForgotGoogleIdToken('');
+          setForgotVerifiedEmail('');
+        }
+        setError(data?.error || 'Failed to update password.');
+        return;
+      }
+
+      await pullServerSync().catch(() => {});
+
+      const resolvedEmail = data?.email || forgotVerifiedEmail;
+      resetForgotFlow(true);
+      setEmail(resolvedEmail);
+      setPassword('');
+      setIsLogin(true);
+      setSuccess(
+        lang === 'ur'
+          ? '✅ نیا پاس ورڈ کامیابی سے بن گیا! اب اپنے نئے پاس ورڈ کے ساتھ لاگ ان کریں۔'
+          : lang === 'ar'
+          ? '✅ تم تعيين كلمة المرور الجديدة بنجاح! يمكنك الآن تسجيل الدخول بها.'
+          : lang === 'bn'
+          ? '✅ নতুন পাসওয়ার্ড সফলভাবে সেট হয়েছে! এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।'
+          : lang === 'hi'
+          ? '✅ नया पासवर्ड सफलतापूर्वक सेट हो गया! अब अपने नए पासवर्ड से लॉगिन करें।'
+          : '✅ New password saved! Please sign in with your new password.'
+      );
+    } catch (err: any) {
+      setError(err?.message || 'Network error while updating password.');
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const handleRequestAdminPasswordReset = async () => {
+    const identifier = forgotEmail.trim();
+    setError('');
+    setSuccess('');
+    setAdminResetSentInfo('');
+
+    if (!identifier) {
+      setError(
+        lang === 'ur'
+          ? 'براہ کرم اپنا رجسٹرڈ ای میل یا فون نمبر درج کریں۔'
+          : lang === 'ar'
+          ? 'يرجى إدخال البريد الإلكتروني أو رقم الهاتف المسجل.'
+          : lang === 'bn'
+          ? 'অনুগ্রহ করে আপনার নিবন্ধিত ইমেল বা ফোন নম্বর লিখুন।'
+          : lang === 'hi'
+          ? 'कृपया अपना पंजीकृत ईमेल या फ़ोन नंबर दर्ज करें।'
+          : 'Please enter your registered email or phone number.'
+      );
+      return;
+    }
+
+    setForgotLoading(true);
+    try {
+      await pushServerSync().catch(() => {});
+      const res = await fetch(getApiEndpoint('/api/auth/forgot-password/request-admin-reset'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, note: forgotAdminNote.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        if (data?.code === 'ACCOUNT_NOT_FOUND') {
+          setError(
+            lang === 'ur'
+              ? '❌ یہ ای میل یا فون نمبر سسٹم میں رجسٹرڈ نہیں ہے۔ براہ کرم درست ای میل درج کریں۔'
+              : lang === 'ar'
+              ? '❌ هذا البريد الإلكتروني أو رقم الهاتف غير مسجل في النظام.'
+              : lang === 'bn'
+              ? '❌ এই ইমেল বা ফোন নম্বরটি সিস্টেমে নিবন্ধিত নয়।'
+              : lang === 'hi'
+              ? '❌ यह ईमेल या फ़ोन नंबर सिस्टम में पंजीकृत नहीं है।'
+              : '❌ No registered account matching this email or phone number was found.'
+          );
+          return;
+        }
+        setError(data?.error || 'Failed to send password reset request.');
+        return;
+      }
+
+      await pullServerSync().catch(() => {});
+      const masked = data?.maskedEmail || identifier;
+      setAdminResetSentInfo(masked);
+      setForgotAdminNote('');
+      setSuccess(
+        lang === 'ur'
+          ? `✅ پاس ورڈ ری سیٹ کی درخواست (${masked}) سپر ایڈمن پینل میں بھیج دی گئی ہے! ایڈمن اب 1 کلک میں آپ کا نیا پاس ورڈ سیٹ کر سکتے ہیں۔`
+          : lang === 'ar'
+          ? `✅ تم إرسال طلب إعادة تعيين كلمة المرور (${masked}) إلى لوحة المسؤول بنجاح!`
+          : lang === 'bn'
+          ? `✅ পাসওয়ার্ড রিসেট অনুরোধ (${masked}) সুপার অ্যাডমিনের কাছে পাঠানো হয়েছে!`
+          : lang === 'hi'
+          ? `✅ पासवर्ड रीसेट अनुरोध (${masked}) सुपर एडमिन को भेज दिया गया है!`
+          : `✅ Reset request sent to Super Admin for ${masked}! Admin can now set your new password from Admin Panel.`
+      );
+    } catch (err: any) {
+      setError(err?.message || 'Network error while submitting request.');
+    } finally {
+      setForgotLoading(false);
+    }
   };
 
   const handleGoogleAuth = async () => {
@@ -246,6 +437,24 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
     setIsGoogleLoading(true);
     try {
       const googleUser = await loginWithGooglePopup();
+      await pullServerSync(true);
+
+      let effectiveInvite: CustomInvite | null = activeInvite;
+      if (!effectiveInvite && typeof window !== 'undefined' && window.location) {
+        const params = new URLSearchParams(window.location.search);
+        const urlToken = params.get('inviteToken') || params.get('token') || params.get('invite') || params.get('inv');
+        if (urlToken) {
+          const foundInv = getCustomInviteByToken(urlToken);
+          if (
+            foundInv &&
+            foundInv.status === 'active' &&
+            (foundInv.isPermanent || !foundInv.expiresAt || new Date(foundInv.expiresAt).getTime() > Date.now())
+          ) {
+            effectiveInvite = foundInv;
+            setActiveInvite(foundInv);
+          }
+        }
+      }
       
       if (isCustomerLogin) {
         // Customer Portal Google login
@@ -277,6 +486,10 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
             setError('⚠️ This customer account index has been deactivated or blocked');
             return;
           }
+          if (isCustomerAccessExpired(match.customer)) {
+            setError('⏰ Access Duration Expired: Your portal access time has ended. Please contact Admin / Merchant to extend your validity.');
+            return;
+          }
           const updatedCustomer = {
             ...match.customer,
             lastLoginTime: new Date().toISOString()
@@ -290,7 +503,12 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
             onCustomerAuthSuccess(updatedCustomer, match.tenant);
           }, 600);
         } else {
-          setMatchingAccounts(approvedMatches.filter(m => !m.customer.isBlocked));
+          const validMatches = approvedMatches.filter(m => !m.customer.isBlocked && !isCustomerAccessExpired(m.customer));
+          if (validMatches.length === 0) {
+            setError('⏰ Your customer profiles are either blocked or have expired access duration.');
+            return;
+          }
+          setMatchingAccounts(validMatches);
         }
       } else {
         // Staff / Merchant / Business Workspace Google login
@@ -298,20 +516,22 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
         const existing = tenants.find(t => t.email.toLowerCase() === googleUser.email.toLowerCase());
         
         if (existing) {
-          if (existing.isActive === false) {
-            setError('🚫 This business workspace is deactivated. Please contact Super Admin.');
+          const suspendMs = existing.tempSuspendedUntil
+            ? (existing.tempSuspendedUntil.includes('T')
+                ? new Date(existing.tempSuspendedUntil).getTime()
+                : new Date(existing.tempSuspendedUntil + 'T23:59:59').getTime())
+            : 0;
+          const isGoogleTempSuspended = !!(existing.tempSuspendedUntil && !Number.isNaN(suspendMs) && suspendMs > Date.now());
+          if (existing.isActive === false || isGoogleTempSuspended) {
+            setError('🚫 This business workspace is blocked or suspended. Please contact Super Admin.');
             return;
           }
           if (existing.isApproved === false) {
             setError('⏳ This business account is awaiting approval by Super Admin Irfan Saeed.');
             return;
           }
+          recordTenantLastLogin(existing.id);
           existing.lastLoginTime = new Date().toISOString();
-          const foundIdx = tenants.findIndex(t => t.id === existing.id);
-          if (foundIdx !== -1) {
-            tenants[foundIdx].lastLoginTime = existing.lastLoginTime;
-            localStorage.setItem('biz_suite_tenants', JSON.stringify(tenants));
-          }
           logAccess('merchant', existing.id, existing.companyName, existing.email, `Logged in with Google Account (${googleUser.email})`);
           setSuccess(`🎉 Google Verified! Welcome back, ${existing.companyName}!`);
           setTimeout(() => {
@@ -332,27 +552,31 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
             taxRate: 5,
             invoicePrefix: 'INV-',
             invoiceNotes: 'Prepared under standard company operational terms and conditions.',
-            subscriptionExpiry: activeInvite ? activeInvite.expiresAt : undefined,
-            allowedHoursStart: activeInvite?.allowedHoursStart,
-            allowedHoursEnd: activeInvite?.allowedHoursEnd,
-            isApproved: activeInvite ? true : false, // Pending Super Admin approval unless pre-approved VIP invite
+            subscriptionExpiry: effectiveInvite ? effectiveInvite.expiresAt : undefined,
+            allowedHoursStart: effectiveInvite?.allowedHoursStart,
+            allowedHoursEnd: effectiveInvite?.allowedHoursEnd,
+            isApproved: effectiveInvite ? true : false, // Pending Super Admin approval unless pre-approved VIP invite
             isActive: true,
             subscriptionStatus: 'active',
             createdAt: new Date().toISOString()
           };
 
-          const regRes = registerTenant(newGoogleTenant, !!activeInvite);
+          const regRes = registerTenant(newGoogleTenant, !!effectiveInvite);
           if (regRes.success) {
-            if (activeInvite) {
-              claimCustomInvite(activeInvite.id, newGoogleTenant.id);
-              logAccess('merchant', newGoogleTenant.id, newGoogleTenant.companyName, newGoogleTenant.email, `VIP Workspace Activated with Google (${googleUser.email})`);
-              setSuccess('🎉 VIP Workspace Activated with Google! Launching dashboard...');
+            const createdTenant = regRes.createdTenant || newGoogleTenant;
+            if (effectiveInvite) {
+              const summary = getTenantAccessTimeSummary(createdTenant);
+              claimCustomInvite(effectiveInvite.id, createdTenant.id);
+              logAccess('merchant', createdTenant.id, createdTenant.companyName, createdTenant.email, `VIP Workspace Activated with Google (${googleUser.email})`);
+              await pushServerSync().catch(() => {});
+              setSuccess(`🎉 VIP Workspace Activated! Allotted Time: ${summary.remainingText}. Launching dashboard...`);
               setTimeout(() => {
-                setActiveUser(newGoogleTenant);
-                onAuthSuccess(newGoogleTenant);
+                setActiveUser(createdTenant);
+                onAuthSuccess(createdTenant);
               }, 600);
             } else {
               logAccess('merchant', newGoogleTenant.id, newGoogleTenant.companyName, newGoogleTenant.email, `New Google user registered: ${googleUser.email} (Pending Admin Approval)`);
+              await pushServerSync().catch(() => {});
               setSuccess(
                 lang === 'ur'
                   ? `🎉 آپ کا گوگل اکاؤنٹ (${googleUser.email}) رجسٹر ہو گیا ہے اور ایڈمن پینل میں موصول ہو چکا ہے!\nایڈمن (عرفان سعید) کے پاس کنٹرول ہے۔ ایڈمن کی منظوری کے بعد آپ اسی گوگل اکاؤنٹ سے لاگ اِن کر سکیں گے۔`
@@ -415,6 +639,10 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
         setError('⚠️ This customer account index has been deactivated or blocked');
         return;
       }
+      if (isCustomerAccessExpired(match.customer)) {
+        setError('⏰ Access Duration Expired: Your customer portal access time has ended. Please contact Admin / Merchant to extend your time.');
+        return;
+      }
       
       // Update last login time
       const updatedCustomer = {
@@ -434,16 +662,16 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
       }, 1000);
     } else {
       // Multiple businesses matching this customer email or phone
-      const activeMatches = approvedMatches.filter(m => !m.customer.isBlocked);
+      const activeMatches = approvedMatches.filter(m => !m.customer.isBlocked && !isCustomerAccessExpired(m.customer));
       if (activeMatches.length === 0) {
-        setError('⚠️ Your profiles are blocked across linked corporate accounts');
+        setError('⚠️ Your profiles are blocked or expired across linked corporate accounts');
         return;
       }
       setMatchingAccounts(activeMatches);
     }
   };
 
-  const handleCustomerSelfRegister = (e: React.FormEvent) => {
+  const handleCustomerSelfRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setSuccess('');
@@ -462,6 +690,8 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
         isBlocked: false,
         isApproved: false, // Customer registrations strictly require merchant / admin approval
       });
+
+      await pushServerSync().catch(() => {});
 
       setSuccess(
         lang === 'ur'
@@ -542,20 +772,39 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
     }, 1000);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setSuccess('');
+
+    await pullServerSync(true);
 
     if (isCustomerLogin) {
       if (unregisteredMode) {
         handleUnregisteredCustomerLookup(e);
       } else if (isCustomerRegister) {
-        handleCustomerSelfRegister(e);
+        await handleCustomerSelfRegister(e);
       } else {
         handleCustomerLoginSubmit(e);
       }
       return;
+    }
+
+    let effectiveInvite: CustomInvite | null = activeInvite;
+    if (!effectiveInvite && typeof window !== 'undefined' && window.location) {
+      const params = new URLSearchParams(window.location.search);
+      const urlToken = params.get('inviteToken') || params.get('token') || params.get('invite') || params.get('inv');
+      if (urlToken) {
+        const foundInv = getCustomInviteByToken(urlToken);
+        if (
+          foundInv &&
+          foundInv.status === 'active' &&
+          (foundInv.isPermanent || !foundInv.expiresAt || new Date(foundInv.expiresAt).getTime() > Date.now())
+        ) {
+          effectiveInvite = foundInv;
+          setActiveInvite(foundInv);
+        }
+      }
     }
 
     if (!email || !password) {
@@ -593,7 +842,13 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
           );
           return;
         }
-        if (found.isActive === false) {
+        const loginSuspMs = found.tempSuspendedUntil
+          ? (found.tempSuspendedUntil.includes('T')
+              ? new Date(found.tempSuspendedUntil).getTime()
+              : new Date(found.tempSuspendedUntil + 'T23:59:59').getTime())
+          : 0;
+        const isLoginTempSuspended = !!(found.tempSuspendedUntil && !Number.isNaN(loginSuspMs) && loginSuspMs > Date.now());
+        if (found.isActive === false || isLoginTempSuspended) {
           setError(
             lang === 'ur'
               ? '🚫 آپ کا اکاؤنٹ سپر ایڈمن کی جانب سے بلاک / معطل کر دیا گیا ہے۔ بحالی کے لیے ایڈمن سے رابطہ کریں۔'
@@ -603,18 +858,13 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
               ? '🚫 আপনার অ্যাকাউন্টটি সুপার অ্যাডমিন কর্তৃক ব্লক / নিষ্ক্রিয় করা হয়েছে। পুনরায় সক্রিয় করতে যোগাযোগ করুন।'
               : lang === 'hi'
               ? '🚫 आपका खाता सुपर एडमिन द्वारा ब्लॉक / निष्क्रिय कर दिया गया है। सहायता के लिए संपर्क करें।'
-              : '🚫 Your account has been BLOCKED or deactivated by Super Admin. Please contact support.'
+              : '🚫 Your account has been BLOCKED or suspended by Super Admin. Please contact support.'
           );
           return;
         }
         // Save last login time
+        recordTenantLastLogin(found.id);
         found.lastLoginTime = new Date().toISOString();
-        const tenantsList = getTenants();
-        const foundIdx = tenantsList.findIndex(t => t.id === found.id);
-        if (foundIdx !== -1) {
-          tenantsList[foundIdx].lastLoginTime = found.lastLoginTime;
-          localStorage.setItem('biz_suite_tenants', JSON.stringify(tenantsList));
-        }
 
         logAccess('merchant', found.id, found.companyName, found.email, 'Logged in via standard ERP login console');
         setActiveUser(found);
@@ -644,21 +894,24 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
         taxRate: 5, // Default 5% standard tax
         invoicePrefix: 'INV-',
         invoiceNotes: 'Prepared under standard company operational terms and conditions.',
-        subscriptionExpiry: activeInvite ? activeInvite.expiresAt : undefined,
-        allowedHoursStart: activeInvite?.allowedHoursStart,
-        allowedHoursEnd: activeInvite?.allowedHoursEnd,
-        isApproved: activeInvite ? true : false,
+        subscriptionExpiry: effectiveInvite ? effectiveInvite.expiresAt : undefined,
+        allowedHoursStart: effectiveInvite?.allowedHoursStart,
+        allowedHoursEnd: effectiveInvite?.allowedHoursEnd,
+        isApproved: effectiveInvite ? true : false,
         isActive: true,
         subscriptionStatus: 'active',
         createdAt: new Date().toISOString()
       };
 
-      const regResult = registerTenant(newTenant, !!activeInvite);
+      const regResult = registerTenant(newTenant, !!effectiveInvite);
       if (regResult.success) {
-        if (activeInvite) {
-          claimCustomInvite(activeInvite.id, newTenant.id);
+        const createdTenant = regResult.createdTenant || newTenant;
+        if (effectiveInvite) {
+          claimCustomInvite(effectiveInvite.id, createdTenant.id);
         }
         if (regResult.requiresApproval) {
+          logAccess('merchant', createdTenant.id, createdTenant.companyName, createdTenant.email, `New user registered via Email: ${createdTenant.email} (Pending Admin Approval)`);
+          await pushServerSync().catch(() => {});
           setSuccess(
             lang === 'ur'
               ? '🎉 رجسٹریشن موصول ہو گئی! آپ کی تفصیلات ایڈمن پینل میں ظاہر ہو چکی ہیں۔ ایڈمن (عرفان سعید) کے پاس مکمل کنٹرول ہے۔ جیسے ہی ایڈمن آپ کے اکاؤنٹ کی منظوری دے گا، آپ اسی ای میل اور پاس ورڈ سے لاگ اِن کر سکیں گے۔'
@@ -670,23 +923,24 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
               ? '🎉 पंजीकरण प्राप्त हुआ! आपका विवरण एडमिन पैनल में दर्ज हो गया है। सुपर एडमिन की मंजूरी के बाद आप लॉगिन कर सकेंगे।'
               : '🎉 Registration received! Your profile details are now visible in the Admin Panel. Waiting for Super Admin Irfan Saeed to approve your access.'
           );
-          logAccess('merchant', newTenant.id, newTenant.companyName, newTenant.email, `New user registered via Email: ${newTenant.email} (Pending Admin Approval)`);
           setTimeout(() => {
             setIsLogin(true);
             setSuccess('');
           }, 4500);
         } else {
+          const summary = getTenantAccessTimeSummary(createdTenant, Date.now(), lang);
+          logAccess('merchant', createdTenant.id, createdTenant.companyName, createdTenant.email, 'Completed self-onboarding and workspace provisioning');
+          await pushServerSync().catch(() => {});
           setSuccess(
             lang === 'ur'
-              ? '🎉 رجسٹریشن کامیاب! آپ کا ورک اسپیس تیار ہو رہا ہے...'
+              ? `🎉 رجسٹریشن کامیاب! آپ کا مقررہ وقت: ${summary.remainingText}۔ ورک اسپیس کھل رہا ہے...`
               : lang === 'ar'
-              ? '🎉 نجح التسجيل! يتم الآن تجهيز مساحة العمل الخاصة بك...'
-              : '🎉 Registration successful! Setting up your workspace and logging you in...'
+              ? `🎉 نجح التسجيل! الوقت المحدد: ${summary.remainingText}. يتم الآن تجهيز مساحة العمل...`
+              : `🎉 Registration successful! Allotted Access Time: ${summary.remainingText}. Launching workspace...`
           );
-          logAccess('merchant', newTenant.id, newTenant.companyName, newTenant.email, 'Completed self-onboarding and workspace provisioning');
           setTimeout(() => {
-            setActiveUser(newTenant);
-            onAuthSuccess(newTenant);
+            setActiveUser(createdTenant);
+            onAuthSuccess(createdTenant);
           }, 1000);
         }
       } else {
@@ -917,7 +1171,7 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
             </div>
           ) : isShareCodeLogin ? (
             /* Magic Share Code Form */
-            <form onSubmit={(e) => {
+            <form onSubmit={async (e) => {
               e.preventDefault();
               setError('');
               setSuccess('');
@@ -928,6 +1182,7 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
                 return;
               }
 
+              await pullServerSync();
               const found = resolveTenantByCode(input, getTenants());
 
               if (found) {
@@ -935,21 +1190,23 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
                   setError('This workspace is pending Super Admin APPROVAL before it can be accessed.');
                   return;
                 }
-                if (found.isActive === false) {
-                  setError('The workspace for this share code is deactivated');
+                const shareSuspMs = found.tempSuspendedUntil
+                  ? (found.tempSuspendedUntil.includes('T')
+                      ? new Date(found.tempSuspendedUntil).getTime()
+                      : new Date(found.tempSuspendedUntil + 'T23:59:59').getTime())
+                  : 0;
+                const isShareTempSuspended = !!(found.tempSuspendedUntil && !Number.isNaN(shareSuspMs) && shareSuspMs > Date.now());
+                if (found.isActive === false || isShareTempSuspended) {
+                  setError('🚫 The workspace for this share code is blocked or suspended.');
                   return;
                 }
                 // Save last login time
+                recordTenantLastLogin(found.id);
                 found.lastLoginTime = new Date().toISOString();
-                const tenantsList = getTenants();
-                const foundIdx = tenantsList.findIndex(t => t.id === found.id);
-                if (foundIdx !== -1) {
-                  tenantsList[foundIdx].lastLoginTime = found.lastLoginTime;
-                  localStorage.setItem('biz_suite_tenants', JSON.stringify(tenantsList));
-                }
 
                 setSuccess('🎉 Secure magic code matching! Mounting isolated tenant database namespace...');
                 logAccess('merchant', found.id, found.companyName, found.email, `Logged in via Share Code: ${input}`);
+                setActiveUser(found);
                 setTimeout(() => {
                   onAuthSuccess(found);
                 }, 1000);
@@ -1284,259 +1541,311 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
               </div>
             )
           ) : isForgotPassword ? (
-            /* Forgot Password / Password Recovery Form for Staff Tenants */
-            <form onSubmit={(e) => {
-              e.preventDefault();
-              setError('');
-              setSuccess('');
-              setRecoveredPassword('');
-              
-              const searchKey = forgotEmail.trim().toLowerCase();
-              const cleanSearchKey = searchKey.replace(/[^\d+]/g, '');
-
-              if (!searchKey) {
-                setError(
-                  lang === 'ur' 
-                    ? 'براہ کرم اپنا ای میل یا فون نمبر درج کریں۔' 
-                    : lang === 'ar' 
-                    ? 'يرجى إدخال البريد الإلكتروني أو رقم الهاتف.' 
-                    : lang === 'bn'
-                    ? 'অনুগ্রহ করে আপনার ইমেল বা ফোন নম্বর লিখুন।'
-                    : lang === 'hi'
-                    ? 'कृपया अपना ईमेल या फ़ोन नंबर दर्ज करें।'
-                    : 'Please enter your email or phone number.'
-                );
-                return;
-              }
-
-              const tenants = getTenants();
-              const foundIndex = tenants.findIndex(u => {
-                const registeredEmail = u.email.toLowerCase();
-                const registeredPhone = (u.phone || '').trim().replace(/[^\d+]/g, '');
-                
-                const emailMatches = registeredEmail === searchKey;
-                const phoneMatches = registeredPhone.length > 0 && cleanSearchKey.length > 0 && (registeredPhone === cleanSearchKey || registeredPhone.endsWith(cleanSearchKey) || cleanSearchKey.endsWith(registeredPhone));
-
-                return emailMatches || phoneMatches;
-              });
-
-              if (foundIndex !== -1) {
-                const matchedTenant = tenants[foundIndex];
-                const activePass = matchedTenant.passwordSha || 'N/A';
-                setRecoveredPassword(activePass);
-                // Store their email so update function matches correctly
-                setForgotEmail(matchedTenant.email);
-                setSuccess(
-                  lang === 'ur'
-                    ? '🔐 اکاؤنٹ مل گیا! نیچے دیے گئے بٹن سے فوری لاگ ان کریں یا نیا پاس ورڈ سیٹ کریں۔'
-                    : lang === 'ar' 
-                    ? '🔐 تم العثور على الحساب! يمكنك تسجيل الدخول أدناه أو تعديل كلمة المرور.'
-                    : lang === 'bn'
-                    ? '🔐 অ্যাকাউন্ট পাওয়া গেছে! নিচে সরাসরি লগ ইন করুন অথবা পাসওয়ার্ড পরিবর্তন করুন।'
-                    : lang === 'hi'
-                    ? '🔐 खाता मिल गया! नीचे सीधे लॉगिन करें या नया पासवर्ड सेट करें।'
-                    : '🔐 Account detected! Log in directly below or update your password.'
-                );
-              } else {
-                setError(
-                  lang === 'ur'
-                    ? '❌ یہ ای میل یا فون نمبر سسٹم میں رجسٹرڈ نہیں ہے۔ براہ کرم دوبارہ کوشش کریں یا ایڈمن عرفان سے رابطہ کریں۔'
-                    : lang === 'ar' 
-                    ? '❌ هذا الحساب غير مسجل في النظام. يرجى المحاولة مرة أخرى أو الاتصال بـ عرفان.'
-                    : lang === 'bn'
-                    ? '❌ এই ইমেল বা ফোন নম্বরটি নিবন্ধিত নয়। পুনরায় চেষ্টা করুন বা অ্যাডমিনের সাথে যোগাযোগ করুন।'
-                    : lang === 'hi'
-                    ? '❌ यह ईमेल या फ़ोन नंबर पंजीकृत नहीं है। कृपया पुन: प्रयास करें।'
-                    : '❌ Email/Phone number not registered in system index. Please try again or contact Admin.'
-                );
-              }
-            }} className="space-y-4 font-sans">
+            /* Easy Zero-OTP Forgot Password Flow (1-Click Google Verification + Admin Reset Request) */
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (forgotLoading) return;
+                if (forgotGoogleIdToken) {
+                  handleSaveGoogleResetPassword();
+                } else {
+                  handleRequestAdminPasswordReset();
+                }
+              }}
+              className="space-y-4 font-sans"
+            >
               <div className="space-y-1.5 text-center">
-                <span className="text-xs text-amber-400 font-extrabold uppercase tracking-widest block bg-amber-950/30 py-1.5 px-2 rounded-lg border border-amber-500/20">
-                  {lang === 'ur' ? '⚠️ پاس ورڈ بازیافت اور لاگ ان' : lang === 'ar' ? '⚠️ استعادة كلمة المرور والدخول' : lang === 'bn' ? '⚠️ পাসওয়ার্ড পুনরুদ্ধার ও লগইন' : lang === 'hi' ? '⚠️ पासवर्ड पुनर्प्राप्ति और लॉगिन' : '⚠️ Password Retrieval & Direct Login'}
+                <span className="text-xs text-indigo-300 font-extrabold uppercase tracking-widest block bg-indigo-950/50 py-1.5 px-2 rounded-lg border border-indigo-500/30">
+                  {lang === 'ur'
+                    ? '🔑 آسان پاس ورڈ ری سیٹ (بغیر OTP)'
+                    : lang === 'ar'
+                    ? '🔑 إعادة تعيين كلمة المرور بسهولة'
+                    : lang === 'bn'
+                    ? '🔑 সহজ পাসওয়ার্ড রিসেট (OTP ছাড়া)'
+                    : lang === 'hi'
+                    ? '🔑 आसान पासवर्ड रीसेट (बिना OTP)'
+                    : '🔑 Easy Password Reset (No OTP Needed)'}
                 </span>
                 <p className="text-[11px] text-slate-300 mt-1 leading-normal">
-                  {lang === 'ur' 
-                    ? 'اپنا رجسٹرڈ ای میل یا فون نمبر درج کریں تاکہ پاس ورڈ فوری حاصل اور تبدیل کر کے لاگ ان کر سکیں۔' 
-                    : lang === 'ar' 
-                    ? 'أدخل البريد الإلكتروني المسجل أو رقم الهاتف لاسترداد كلمة المرور وتعديلها وتسجيل الدخول فوراً.'
+                  {forgotGoogleIdToken
+                    ? lang === 'ur'
+                      ? `تصدیق شدہ اکاؤنٹ (${forgotVerifiedEmail}) کے لیے اپنی مرضی کا نیا پاس ورڈ درج کریں۔`
+                      : lang === 'ar'
+                      ? `أدخل كلمة المرور الجديدة لحسابك الموثق (${forgotVerifiedEmail}).`
+                      : lang === 'bn'
+                      ? `যাচাইকৃত অ্যাকাউন্ট (${forgotVerifiedEmail})-এর জন্য নতুন পাসওয়ার্ড লিখুন।`
+                      : lang === 'hi'
+                      ? `सत्यापित खाते (${forgotVerifiedEmail}) के लिए नया पासवर्ड दर्ज करें।`
+                      : `Create any new password for your verified account (${forgotVerifiedEmail}).`
+                    : lang === 'ur'
+                    ? 'اپنے Google اکاؤنٹ سے فوراً تصدیق کر کے نیا پاس ورڈ بنائیں، یا ایڈمن کو ری سیٹ کی درخواست بھیجیں۔'
+                    : lang === 'ar'
+                    ? 'تحقق فوراً عبر حساب Google لتعيين كلمة مرور جديدة، أو أرسل طلباً للمسؤول.'
                     : lang === 'bn'
-                    ? 'আপনার নিবন্ধিত ইমেল বা ফোন নম্বর লিখুন এবং পাসওয়ার্ড পুনরুদ্ধার করে লগইন করুন।'
+                    ? 'Google অ্যাকাউন্ট দিয়ে যাচাই করে সাথে সাথে নতুন পাসওয়ার্ড সেট করুন, অথবা অ্যাডমিনকে অনুরোধ পাঠান।'
                     : lang === 'hi'
-                    ? 'अपना पंजीकृत ईमेल या फ़ोन नंबर दर्ज करें और तुरंत पासवर्ड प्राप्त करके लॉगिन करें।'
-                    : 'Enter your registered business account email or phone number to retrieve your password and sign in instantly.'}
+                    ? 'अपने Google खाते से तुरंत सत्यापित करके नया पासवर्ड बनाएं, या एडमिन को अनुरोध भेजें।'
+                    : 'Verify in 1 click with Google to set a new password right away, or notify Super Admin to reset it for you.'}
                 </p>
               </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-                  <Mail className="w-3.5 h-3.5 text-indigo-400" />
-                  {lang === 'ur' ? 'رجسٹرڈ ای میل یا فون نمبر' : lang === 'ar' ? 'البريد الإلكتروني أو رقم الهاتف المسجل' : lang === 'bn' ? 'নিবন্ধিত ইমেল বা ফোন নম্বর' : lang === 'hi' ? 'पंजीकृत ईमेल या फ़ोन नंबर' : 'Registered Email or Phone Number'}
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder={lang === 'ur' ? 'مثال: +923001234567 یا user@business.com' : lang === 'ar' ? 'مثال: +971501234567 أو CEO@business.com' : 'E.g., +971501234567 or CEO@business.com'}
-                  value={forgotEmail}
-                  onChange={(e) => setForgotEmail(e.target.value)}
-                  className="w-full bg-black/40 border border-white/5 focus:border-indigo-500/60 rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-600 outline-none transition-all"
-                />
-              </div>
-
-              {recoveredPassword && (
-                <div className="space-y-3.5 p-4 bg-indigo-950/70 border border-indigo-500/40 rounded-2xl text-center shadow-xl animate-fadeIn">
-                  <div className="flex items-center justify-between pb-2 border-b border-indigo-900/50">
-                    <span className="text-[11px] font-bold text-indigo-200 flex items-center gap-1.5">
-                      <Key className="w-3.5 h-3.5 text-amber-400" />
-                      {lang === 'ur' ? 'اکاؤنٹ کا فعال پاس ورڈ:' : lang === 'ar' ? 'كلمة مرور الحساب الحالية:' : lang === 'bn' ? 'অ্যাকাউন্টের পাসওয়ার্ড:' : lang === 'hi' ? 'खाता पासवर्ड:' : 'Current Account Password:'}
+              {forgotGoogleIdToken ? (
+                /* Step after Google Verification: Create New Password directly */
+                <div className="space-y-3 p-4 bg-emerald-950/25 border border-emerald-500/35 rounded-2xl">
+                  <div className="flex items-center justify-between text-[11px] pb-2 border-b border-emerald-500/20">
+                    <span className="text-emerald-300 font-bold flex items-center gap-1.5 truncate max-w-[220px]">
+                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                      {forgotVerifiedEmail}
                     </span>
-                    <span className="text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full font-bold">
-                      {lang === 'ur' ? 'تصدیق شدہ' : lang === 'ar' ? 'تم التحقق' : 'Verified'}
-                    </span>
-                  </div>
-
-                  <div className="py-2.5 px-3 bg-black/60 rounded-xl border border-emerald-500/25 flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-xs text-slate-400 font-mono truncate max-w-[180px]">
-                      {forgotEmail}
-                    </span>
-                    <strong className="text-emerald-300 text-sm tracking-wider select-all font-mono bg-emerald-950/50 px-2 py-0.5 rounded border border-emerald-500/30">
-                      {recoveredPassword}
-                    </strong>
-                  </div>
-
-                  {/* PROMINENT DIRECT LOGIN BUTTONS ON THIS EXACT PAGE */}
-                  <div className="space-y-2 pt-1">
                     <button
                       type="button"
-                      onClick={() => handleProceedToLogin(forgotEmail, recoveredPassword, true)}
-                      className="w-full bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-extrabold py-3 px-4 rounded-xl text-xs transition shadow-lg shadow-emerald-600/30 flex items-center justify-center gap-2 cursor-pointer transform hover:-translate-y-0.5"
-                    >
-                      <LogIn className="w-4 h-4" />
-                      <span>
-                        {lang === 'ur' 
-                          ? '🔑 اسی پاس ورڈ سے براہ راست لاگ ان کریں (1-Click)' 
-                          : lang === 'ar' 
-                          ? '🔑 تسجيل الدخول الفوري بهذه الكلمة' 
-                          : lang === 'bn' 
-                          ? '🔑 এই পাসওয়ার্ড দিয়ে সরাসরি লগ ইন করুন' 
-                          : lang === 'hi' 
-                          ? '🔑 इस पासवर्ड से अभी लॉगिन करें' 
-                          : '🔑 Log In With This Password (1-Click)'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleProceedToLogin(forgotEmail, recoveredPassword, false)}
-                      className="w-full bg-indigo-900/50 hover:bg-indigo-900/80 border border-indigo-700/50 text-indigo-200 hover:text-white font-bold py-2.5 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <span>
-                        {lang === 'ur' 
-                          ? 'لاگ ان فارم پر جائیں (پاس ورڈ خودکار درج ہو جائے گا)' 
-                          : lang === 'ar' 
-                          ? 'الانتقال لنموذج تسجيل الدخول (معبأة مسبقاً)' 
-                          : lang === 'bn'
-                          ? 'লগইন ফর্মে যান (স্বয়ংক্রিয় পূরণ)'
-                          : lang === 'hi'
-                          ? 'लॉगिन स्क्रीन पर जाएं (ऑटो-भरा हुआ)'
-                          : 'Go to Standard Login Form (Auto-filled)'}
-                      </span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  
-                  {/* Optional password update field */}
-                  <div className="pt-3 border-t border-indigo-900/50 space-y-2 text-left">
-                     <label className="text-[11px] font-bold text-slate-300 block">
-                       {lang === 'ur' ? '✏️ یا نیا پاس ورڈ سیٹ کریں:' : lang === 'ar' ? '✏️ أو تعيين كلمة مرور جديدة:' : lang === 'bn' ? '✏️ অথবা নতুন পাসওয়ার্ড দিন:' : lang === 'hi' ? '✏️ या नया पासवर्ड सेट करें:' : '✏️ Or Update Password Instantly:'}
-                     </label>
-                     <div className="flex gap-2">
-                       <input
-                         type="text"
-                         placeholder={lang === 'ur' ? 'نیا پاس ورڈ لکھیں...' : lang === 'ar' ? 'اكتب كلمة مرور جديدة...' : 'Type new secure password...'}
-                         value={newPassword}
-                         onChange={(e) => setNewPassword(e.target.value)}
-                         className="flex-1 bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-600 outline-none"
-                       />
-                       <button
-                         type="button"
-                         onClick={() => {
-                           if (!newPassword.trim()) {
-                             alert(lang === 'ur' ? 'براہ کرم نیا پاس ورڈ درج کریں۔' : 'Please type a valid password.');
-                             return;
-                           }
-                           const tenantsList = getTenants();
-                           const foundIdx = tenantsList.findIndex(u => u.email.toLowerCase() === forgotEmail.trim().toLowerCase());
-                           if (foundIdx !== -1) {
-                             const updatedPass = newPassword.trim();
-                             tenantsList[foundIdx].passwordSha = updatedPass;
-                             localStorage.setItem('biz_suite_tenants', JSON.stringify(tenantsList));
-                             setRecoveredPassword(updatedPass);
-                             setNewPassword('');
-                             setSuccess(
-                               lang === 'ur' 
-                                 ? '✅ نیا پاس ورڈ کامیابی سے محفوظ ہو گیا! لاگ ان کرنے کے لیے اوپر دیے گئے بٹن پر کلک کریں۔' 
-                                 : lang === 'ar' 
-                                 ? '✅ تم تحديث كلمة المرور بنجاح! اضغط على زر تسجيل الدخول للمتابعة.' 
-                                 : '✅ Password updated successfully! Click "Log In With This Password" above to continue.'
-                             );
-                           }
-                         }}
-                         className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-3.5 py-1.5 rounded-lg transition shrink-0 cursor-pointer"
-                       >
-                         {lang === 'ur' ? 'محفوظ کریں' : lang === 'ar' ? 'حفظ' : 'Save'}
-                       </button>
-                     </div>
-                   </div>
-                </div>
-              )}
-
-              {/* Action Buttons */}
-              <div className="flex gap-2 pt-1">
-                {recoveredPassword ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => handleProceedToLogin(forgotEmail, recoveredPassword, true)}
-                      className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold py-2.5 px-4 rounded-xl text-xs transition uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-600/25"
-                    >
-                      <LogIn className="w-4 h-4" />
-                      <span>{lang === 'ur' ? 'لاگ ان کریں' : lang === 'ar' ? 'تسجيل الدخول' : lang === 'bn' ? 'লগ ইন করুন' : lang === 'hi' ? 'लॉगिन करें' : 'Log In Now'}</span>
-                    </button>
-                    <button
-                      type="button"
+                      disabled={forgotLoading}
                       onClick={() => {
-                        handleProceedToLogin(forgotEmail, recoveredPassword, false);
-                      }}
-                      className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition tracking-wider cursor-pointer"
-                    >
-                      {lang === 'ur' ? 'لاگ ان اسکرین' : lang === 'ar' ? 'شاشة الدخول' : 'Login Screen'}
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="submit"
-                      className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-2.5 px-4 rounded-xl text-xs transition uppercase tracking-wider cursor-pointer"
-                    >
-                      {lang === 'ur' ? 'اکاؤنٹ تلاش کریں' : lang === 'ar' ? 'التحقق واستعادة كلمة المرور' : lang === 'bn' ? 'অ্যাকাউন্ট খুঁজুন' : lang === 'hi' ? 'खाता खोजें' : 'Verify Email / Phone'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsForgotPassword(false);
-                        setForgotEmail('');
-                        setRecoveredPassword('');
+                        setForgotGoogleIdToken('');
+                        setForgotVerifiedEmail('');
                         setNewPassword('');
+                        setConfirmNewPassword('');
                         setError('');
                         setSuccess('');
                       }}
-                      className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition tracking-wider cursor-pointer"
+                      className="text-slate-400 hover:text-white underline cursor-pointer text-[10px]"
                     >
-                      {lang === 'ur' ? 'واپس لاگ ان' : lang === 'ar' ? 'العودة' : 'Back to Login'}
+                      {lang === 'ur' ? 'تبدیل کریں' : lang === 'ar' ? 'تغيير' : 'Change'}
                     </button>
-                  </>
-                )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                      {lang === 'ur'
+                        ? 'نیا پاس ورڈ (اپنی مرضی کا کوئی بھی)'
+                        : lang === 'ar'
+                        ? 'كلمة المرور الجديدة'
+                        : lang === 'bn'
+                        ? 'নতুন পাসওয়ার্ড'
+                        : lang === 'hi'
+                        ? 'नया पासवर्ड'
+                        : 'New Password (Any Password You Prefer)'}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showNewPassword ? 'text' : 'password'}
+                        required
+                        disabled={forgotLoading}
+                        placeholder={lang === 'ur' ? 'نیا پاس ورڈ لکھیں...' : 'Enter new password...'}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        className="w-full bg-black/50 border border-white/10 focus:border-emerald-500/60 rounded-xl px-4 py-2.5 pr-10 text-sm text-white placeholder-slate-600 outline-none transition-all"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPassword(v => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                        aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                      <Key className="w-3.5 h-3.5 text-emerald-400" />
+                      {lang === 'ur'
+                        ? 'نئے پاس ورڈ کی تصدیق کریں'
+                        : lang === 'ar'
+                        ? 'تأكيد كلمة المرور الجديدة'
+                        : lang === 'bn'
+                        ? 'নতুন পাসওয়ার্ড নিশ্চিত করুন'
+                        : lang === 'hi'
+                        ? 'नए पासवर्ड की पुष्टि करें'
+                        : 'Confirm New Password'}
+                    </label>
+                    <input
+                      type={showNewPassword ? 'text' : 'password'}
+                      required
+                      disabled={forgotLoading}
+                      placeholder={lang === 'ur' ? 'دوبارہ نیا پاس ورڈ لکھیں...' : 'Confirm new password...'}
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      className="w-full bg-black/50 border border-white/10 focus:border-emerald-500/60 rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-600 outline-none transition-all"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={forgotLoading}
+                    className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold py-2.5 px-4 rounded-xl text-xs transition uppercase tracking-wider cursor-pointer flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-600/25"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>
+                      {forgotLoading
+                        ? lang === 'ur' ? 'محفوظ ہو رہا ہے...' : 'Saving...'
+                        : lang === 'ur'
+                        ? 'نیا پاس ورڈ محفوظ کریں'
+                        : lang === 'ar'
+                        ? 'حفظ كلمة المرور الجديدة'
+                        : lang === 'bn'
+                        ? 'নতুন পাসওয়ার্ড সেভ করুন'
+                        : lang === 'hi'
+                        ? 'नया पासवर्ड सेव करें'
+                        : 'Save New Password'}
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Method 1: Instant 1-Click Google Verification (No OTP needed) */}
+                  <div className="p-3.5 bg-indigo-950/40 border border-indigo-500/35 rounded-2xl space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-indigo-200 flex items-center gap-1.5">
+                        <Zap className="w-3.5 h-3.5 text-amber-400" />
+                        {lang === 'ur'
+                          ? 'فوری طریقہ (Gmail / Google اکاؤنٹ)'
+                          : lang === 'ar'
+                          ? 'الطريقة الفورية (حساب Google)'
+                          : lang === 'bn'
+                          ? 'তাৎক্ষণিক উপায় (Google অ্যাকাউন্ট)'
+                          : lang === 'hi'
+                          ? 'तुरंत तरीका (Google खाता)'
+                          : 'Instant Self-Reset (Google Account)'}
+                      </span>
+                      <span className="text-[9px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+                        {lang === 'ur' ? 'بغیر OTP' : 'No OTP'}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={forgotLoading}
+                      onClick={handleGoogleVerifyForReset}
+                      className="w-full bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-900 font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                    >
+                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                        <path fill="#EA4335" d="M12 5c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 1.09 14.97 0 12 0 7.7 0 3.99 2.47 2.18 6.07l3.66 2.84c.87-2.6 3.3-4.41 6.16-4.41z" />
+                        <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.89 3c2.28-2.1 3.53-5.2 3.53-8.82z" />
+                        <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
+                        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.89-3c-1.08.72-2.45 1.16-4.04 1.16-2.86 0-5.29-1.81-6.16-4.41H2.18v2.84C3.99 21.53 7.7 24 12 24z" />
+                      </svg>
+                      <span>
+                        {forgotLoading
+                          ? lang === 'ur' ? 'تصدیق ہو رہی ہے...' : 'Verifying...'
+                          : lang === 'ur'
+                          ? 'Google سے تصدیق کر کے نیا پاس ورڈ بنائیں'
+                          : lang === 'ar'
+                          ? 'التحقق عبر Google وتعيين كلمة مرور جديدة'
+                          : lang === 'bn'
+                          ? 'Google দিয়ে যাচাই করে নতুন পাসওয়ার্ড দিন'
+                          : lang === 'hi'
+                          ? 'Google से सत्यापित करके नया पासवर्ड बनाएं'
+                          : 'Verify with Google & Set New Password'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Divider */}
+                  <div className="relative flex items-center py-0.5">
+                    <div className="flex-grow border-t border-slate-800" />
+                    <span className="shrink mx-3 text-[10px] font-bold uppercase text-slate-500">
+                      {lang === 'ur' ? 'یا ایڈمن سے ری سیٹ کروائیں' : lang === 'ar' ? 'أو طلب من المسؤول' : 'OR Request Admin Reset'}
+                    </span>
+                    <div className="flex-grow border-t border-slate-800" />
+                  </div>
+
+                  {/* Method 2: Non-Google Email / Phone — Direct Request to Super Admin Inbox */}
+                  <div className="space-y-2.5 p-3.5 bg-slate-900/60 border border-slate-800 rounded-2xl">
+                    <div className="space-y-1">
+                      <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                        <Mail className="w-3.5 h-3.5 text-indigo-400" />
+                        {lang === 'ur'
+                          ? 'رجسٹرڈ ای میل یا فون نمبر'
+                          : lang === 'ar'
+                          ? 'البريد الإلكتروني أو رقم الهاتف المسجل'
+                          : lang === 'bn'
+                          ? 'নিবন্ধিত ইমেল বা ফোন নম্বর'
+                          : lang === 'hi'
+                          ? 'पंजीकृत ईमेल या फ़ोन नंबर'
+                          : 'Registered Email or Phone Number'}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        disabled={forgotLoading}
+                        placeholder={
+                          lang === 'ur'
+                            ? 'مثال: user@business.com یا +923001234567'
+                            : 'E.g., user@business.com or +923001234567'
+                        }
+                        value={forgotEmail}
+                        onChange={(e) => setForgotEmail(e.target.value)}
+                        className="w-full bg-black/40 border border-white/10 focus:border-indigo-500/60 rounded-xl px-4 py-2 text-sm text-white placeholder-slate-600 outline-none transition-all"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-slate-400">
+                        {lang === 'ur'
+                          ? 'رابطہ نمبر یا پیغام (اختیاری)'
+                          : lang === 'ar'
+                          ? 'رقم التواصل أو ملاحظة (اختياري)'
+                          : 'WhatsApp / Contact Note (Optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        disabled={forgotLoading}
+                        placeholder={
+                          lang === 'ur'
+                            ? 'مثال: WhatsApp +92300... پر نیا پاس ورڈ بتا دیں'
+                            : 'E.g., Send new password to my WhatsApp...'
+                        }
+                        value={forgotAdminNote}
+                        onChange={(e) => setForgotAdminNote(e.target.value)}
+                        className="w-full bg-black/40 border border-white/10 focus:border-indigo-500/60 rounded-xl px-3.5 py-2 text-xs text-white placeholder-slate-600 outline-none transition-all"
+                      />
+                    </div>
+
+                    {adminResetSentInfo && (
+                      <div className="p-2.5 bg-emerald-950/35 border border-emerald-500/35 rounded-xl text-[11px] text-emerald-200 leading-relaxed">
+                        {lang === 'ur'
+                          ? `📩 آپ کی درخواست (${adminResetSentInfo}) سپر ایڈمن ان باکس میں پہنچ چکی ہے۔`
+                          : `📩 Reset request for ${adminResetSentInfo} is now in Super Admin Inbox.`}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={forgotLoading}
+                      className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-bold py-2.5 px-4 rounded-xl text-xs transition uppercase tracking-wider cursor-pointer flex items-center justify-center gap-1.5"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>
+                        {forgotLoading
+                          ? lang === 'ur' ? 'بھیجا جا رہا ہے...' : 'Sending...'
+                          : lang === 'ur'
+                          ? 'سپر ایڈمن کو ری سیٹ درخواست بھیجیں'
+                          : lang === 'ar'
+                          ? 'إرسال طلب إعادة التعيين للمسؤول'
+                          : lang === 'bn'
+                          ? 'অ্যাডমিনকে রিসেট অনুরোধ পাঠান'
+                          : lang === 'hi'
+                          ? 'एडमिन को रीसेट अनुरोध भेजें'
+                          : 'Request Admin Password Reset'}
+                      </span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* Back to Login Button */}
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={forgotLoading}
+                  onClick={() => resetForgotFlow(true)}
+                  className="w-full px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition tracking-wider cursor-pointer"
+                >
+                  {lang === 'ur' ? '← واپس لاگ ان اسکرین' : lang === 'ar' ? '← العودة لتسجيل الدخول' : '← Back to Login'}
+                </button>
               </div>
 
               <div className="bg-slate-900/40 border border-slate-800 p-2.5 rounded-lg text-[10px] text-indigo-400 mt-2 font-mono leading-relaxed text-center">
@@ -1557,7 +1866,13 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-200 leading-snug">
-                    You are invited by Super Admin Irfan Saeed. Validity granted: <strong className="text-amber-400 font-mono">{activeInvite.durationLabel}</strong>.
+                    You are invited by Super Admin Irfan Saeed. Allotted Time / مقررہ وقت:{' '}
+                    <strong className="text-amber-400 font-mono">{activeInvite.durationLabel}</strong>
+                    {activeInvite.allowedHoursStart && activeInvite.allowedHoursEnd && (
+                      <span className="block text-cyan-300 font-mono text-[10px] mt-0.5">
+                        🕒 Daily Hours: {activeInvite.allowedHoursStart} - {activeInvite.allowedHoursEnd}
+                      </span>
+                    )}
                   </p>
                   <div className="flex items-center gap-1.5 text-[10px] text-emerald-400 font-bold font-mono">
                     <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1566,7 +1881,7 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
 
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       const company = companyName || activeInvite.companyName || 'Business Enterprise';
                       const mail = email || activeInvite.email;
                       const phone = tenantPhone || activeInvite.phone || '';
@@ -1592,12 +1907,15 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
 
                       const regResult = registerTenant(newTenant, true);
                       if (regResult.success) {
-                        claimCustomInvite(activeInvite.id, newTenant.id);
-                        setSuccess('🎉 VIP Workspace Activated! Launching dashboard...');
-                        logAccess('merchant', newTenant.id, newTenant.companyName, newTenant.email, 'Claimed VIP invitation via 1-Click Launch');
+                        const createdTenant = regResult.createdTenant || newTenant;
+                        const summary = getTenantAccessTimeSummary(createdTenant);
+                        claimCustomInvite(activeInvite.id, createdTenant.id);
+                        logAccess('merchant', createdTenant.id, createdTenant.companyName, createdTenant.email, 'Claimed VIP invitation via 1-Click Launch');
+                        await pushServerSync().catch(() => {});
+                        setSuccess(`🎉 VIP Workspace Activated! Allotted Time: ${summary.remainingText}. Launching dashboard...`);
                         setTimeout(() => {
-                          setActiveUser(newTenant);
-                          onAuthSuccess(newTenant);
+                          setActiveUser(createdTenant);
+                          onAuthSuccess(createdTenant);
                         }, 600);
                       } else {
                         const existing = getTenants().find(t => t.email.toLowerCase() === mail.toLowerCase());
@@ -1710,9 +2028,9 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
                     <button
                       type="button"
                       onClick={() => {
+                        resetForgotFlow(false);
+                        if (email.trim()) setForgotEmail(email.trim());
                         setIsForgotPassword(true);
-                        setError('');
-                        setSuccess('');
                       }}
                       className="text-[11px] text-indigo-400 font-medium hover:underline hover:text-indigo-300 cursor-pointer outline-none"
                     >

@@ -68,6 +68,7 @@ export interface ActiveSession {
   companyName: string;
   activeModule: string;
   lastActiveTime: string;
+  updatedAt?: string;
   ipAddress: string;
   userAgent: string;
   deviceInfo: string;
@@ -83,6 +84,8 @@ export interface Customer {
   createdAt: string;
   isBlocked?: boolean; // Block/Unblock customer access
   isApproved?: boolean; // Self-registered customers are pending until approved by merchant
+  accessExpiresAt?: string; // ISO date/timestamp for customer portal validity (undefined = Permanent)
+  lastLoginTime?: string; // Last portal login timestamp
 }
 
 export interface Product {
@@ -123,7 +126,7 @@ export interface Invoice {
   amountPaid?: number;
   balanceDue?: number;
   notes: string;
-  status: 'paid' | 'unpaid' | 'overdue';
+  status: 'paid' | 'unpaid' | 'overdue' | 'normal';
   paymentMethod?: 'cash' | 'card' | 'bank' | 'credit' | 'other';
   createdAt: string;
 }
@@ -196,6 +199,11 @@ export interface DashboardStats {
   profit: number;
   customerCount: number;
   lowStockCount: number;
+  collectedSales?: number;
+  pendingReceivables?: number;
+  totalInvoiced?: number;
+  invoiceCount?: number;
+  unpaidInvoiceCount?: number;
 }
 
 export interface CustomerPayment {

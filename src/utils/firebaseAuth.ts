@@ -22,11 +22,12 @@ export interface GoogleAuthResult {
   displayName: string;
   photoURL?: string;
   uid: string;
+  idToken: string;
 }
 
 /**
  * Sign in with Google Account popup.
- * Returns the authenticated user's email, name, and uid.
+ * Returns the authenticated user's email, name, uid, and Firebase ID token.
  */
 export async function loginWithGooglePopup(): Promise<GoogleAuthResult> {
   try {
@@ -35,11 +36,13 @@ export async function loginWithGooglePopup(): Promise<GoogleAuthResult> {
     if (!user.email) {
       throw new Error('Google account did not provide an email address.');
     }
+    const idToken = await user.getIdToken();
     return {
       email: user.email.toLowerCase(),
       displayName: user.displayName || user.email.split('@')[0],
       photoURL: user.photoURL || undefined,
-      uid: user.uid
+      uid: user.uid,
+      idToken
     };
   } catch (error: any) {
     console.error('Firebase Google Sign-In Error:', error);

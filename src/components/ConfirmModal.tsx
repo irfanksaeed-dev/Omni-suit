@@ -7,10 +7,11 @@ import { Language } from '../types';
 interface ConfirmModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   title?: string;
   message: string;
   language?: Language;
+  confirmText?: string;
 }
 
 export default function ConfirmModal({
@@ -20,9 +21,11 @@ export default function ConfirmModal({
   title,
   message,
   language = 'en',
+  confirmText,
 }: ConfirmModalProps) {
-  const t = translations[language];
+  const t = translations[language] || translations.en;
   const isRtl = language === 'ar' || language === 'ur';
+  const [isRunning, setIsRunning] = React.useState(false);
 
   return (
     <AnimatePresence>
@@ -33,7 +36,7 @@ export default function ConfirmModal({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onClick={() => { if (!isRunning) onClose(); }}
             className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm"
           />
 
@@ -71,21 +74,28 @@ export default function ConfirmModal({
             <div className={`mt-6 flex justify-end gap-3 ${isRtl ? 'flex-row-reverse' : ''}`}>
               <button
                 type="button"
+                disabled={isRunning}
                 onClick={onClose}
-                className="px-4 py-2 border border-white/5 hover:bg-white/5 text-slate-350 font-semibold text-xs rounded-xl transition cursor-pointer"
+                className="px-4 py-2 border border-white/5 hover:bg-white/5 disabled:opacity-50 text-slate-350 font-semibold text-xs rounded-xl transition cursor-pointer"
               >
                 {t.cancel || 'Cancel'}
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  onConfirm();
-                  onClose();
+                disabled={isRunning}
+                onClick={async () => {
+                  try {
+                    setIsRunning(true);
+                    await onConfirm();
+                    onClose();
+                  } finally {
+                    setIsRunning(false);
+                  }
                 }}
-                className="px-4 py-2 bg-gradient-to-r from-rose-600 to-rose-700 hover:opacity-90 text-white font-bold text-xs rounded-xl shadow-lg transition cursor-pointer flex items-center gap-1.5"
+                className="px-4 py-2 bg-gradient-to-r from-rose-600 to-rose-700 hover:opacity-90 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-lg transition cursor-pointer flex items-center gap-1.5"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                {t.delete || 'Delete'}
+                {isRunning ? '...' : (confirmText || t.delete || 'Delete')}
               </button>
             </div>
           </motion.div>

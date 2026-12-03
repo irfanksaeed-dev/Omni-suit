@@ -12,8 +12,8 @@ interface PurchasesModuleProps {
 }
 
 export default function PurchasesModule({ user, onRefreshStats }: PurchasesModuleProps) {
-  const t = translations[user.language];
-  const symbol = currencySymbols[user.currency];
+  const t = translations[user.language] || translations.en;
+  const symbol = currencySymbols[user.currency] || '$';
 
   const [purchases, setPurchases] = useState<PurchaseRecord[]>(() => getPurchases(user.id));
   const [searchTerm, setSearchTerm] = useState('');

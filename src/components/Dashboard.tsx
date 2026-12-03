@@ -1,26 +1,36 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { UserTenant, DashboardStats, Language } from '../types';
 import { translations, currencySymbols } from '../translations';
 import { 
   TrendingUp, TrendingDown, DollarSign, Users, AlertTriangle, FileText, PlusCircle, 
   ShoppingBag, Share2, Copy, Check, ExternalLink, ShieldCheck, RefreshCw,
-  X, Search, Calendar, Briefcase, Award, Eye
+  X, Search, Calendar, Briefcase, Award, Eye, Clock
 } from 'lucide-react';
 import { 
-  getDashboardStats, getSales, getInvoices, getProducts, resetTenantData,
-  getExpenses, getCustomers, getPurchases 
+  getDashboardStats, getSales, getInvoices, getProducts, resetTenantDataAsync,
+  getExpenses, getCustomers, getPurchases, isLegacySeedInvoice
 } from '../db';
 import { motion } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
+import { getTenantAccessTimeSummary } from '../utils/accessTime';
 
 interface DashboardProps {
   user: UserTenant;
   stats: DashboardStats;
   onNavigate: (module: string) => void;
   language?: Language;
+  onOpenProfitLossAdvisor?: () => void;
+  isPlAdvisorDisabled?: boolean;
 }
 
-export default function Dashboard({ user, stats, onNavigate, language }: DashboardProps) {
+export default function Dashboard({
+  user,
+  stats,
+  onNavigate,
+  language,
+  onOpenProfitLossAdvisor,
+  isPlAdvisorDisabled = false,
+}: DashboardProps) {
   const activeLang: Language = language || user.language || 'en';
   const t = translations[activeLang] || translations.en;
   const symbol = currencySymbols[user.currency];
@@ -28,23 +38,38 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [showResetModal, setShowResetModal] = useState(false);
+  const [resetBanner, setResetBanner] = useState('');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const accessSummary = getTenantAccessTimeSummary(user, nowMs, activeLang);
   
   // Interactive KPI and row detailed selection state
   const [detailModal, setDetailModal] = useState<{
-    type: 'sale' | 'invoice' | 'product' | 'kpi_sales' | 'kpi_expenses' | 'kpi_profit' | 'kpi_customers' | 'best_seller';
+    type: 'sale' | 'invoice' | 'product' | 'kpi_sales' | 'kpi_expenses' | 'kpi_profit' | 'kpi_customers' | 'kpi_receivables' | 'best_seller';
     data: any;
   } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
-  const openDetailModal = (type: 'sale' | 'invoice' | 'product' | 'kpi_sales' | 'kpi_expenses' | 'kpi_profit' | 'kpi_customers' | 'best_seller', data: any) => {
+  const openDetailModal = (type: 'sale' | 'invoice' | 'product' | 'kpi_sales' | 'kpi_expenses' | 'kpi_profit' | 'kpi_customers' | 'kpi_receivables' | 'best_seller', data: any) => {
     setSearchQuery('');
     setDetailModal({ type, data });
   };
 
-  const handleResetConfirm = () => {
-    resetTenantData(user.id);
+  const handleResetConfirm = async () => {
+    await resetTenantDataAsync(user.id);
     setShowResetModal(false);
-    window.location.reload();
+    setDetailModal(null);
+    setResetBanner(
+      activeLang === 'ur'
+        ? `صرف آپ کے ٹیننٹ (${user.companyName} / ${user.id}) کا ڈیٹا ری سیٹ کیا گیا ہے۔ باقی تمام ٹیننٹس کا ڈیٹا محفوظ ہے۔`
+        : `Reset complete for "${user.companyName}" (${user.id}) only. All other tenants remain unaffected.`
+    );
+    setTimeout(() => setResetBanner(''), 5000);
   };
 
   // Dynamically derive short code from Tenant ID suffix
@@ -93,8 +118,29 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
     setTimeout(() => setCopiedCode(false), 2000);
   };
 
-  const recentSales = getSales(user.id).slice(-4).reverse();
-  const recentInvoices = getInvoices(user.id).slice(-4).reverse();
+  const allSalesRaw = getSales(user.id);
+  const allInvoicesRaw = getInvoices(user.id);
+  const linkedInvIds = new Set(allSalesRaw.map(s => s.invoiceId).filter(Boolean) as string[]);
+  const unlinkedInvoiceSales = allInvoicesRaw
+    .filter(inv => !linkedInvIds.has(inv.id) && !isLegacySeedInvoice(inv))
+    .map(inv => ({
+      id: `inv-sale-${inv.id}`,
+      tenantId: inv.tenantId,
+      invoiceId: inv.id,
+      customerId: inv.customerId,
+      customerName: inv.customerName,
+      date: inv.date,
+      amount: Number(inv.total) || 0,
+      category: inv.status === 'paid' ? 'Invoice Payment' : inv.status === 'normal' ? 'Invoice Sale' : 'Credit Invoice',
+      description: `Invoice #${inv.invoiceNumber}`,
+      paymentMethod: (inv.paymentMethod || (inv.status === 'unpaid' || inv.status === 'overdue' ? 'credit' : 'bank')) as 'cash' | 'card' | 'bank' | 'credit' | 'other',
+      createdAt: inv.createdAt,
+      isCredit: inv.status === 'unpaid' || inv.status === 'overdue',
+    }));
+
+  const combinedSalesList = [...allSalesRaw, ...unlinkedInvoiceSales];
+  const recentSales = combinedSalesList.slice(-4).reverse();
+  const recentInvoices = allInvoicesRaw.slice(-4).reverse();
   const criticalProducts = getProducts(user.id).filter(p => p.stock <= p.minStockAlert);
 
   // Dynamic Best Selling Products derivation
@@ -152,15 +198,64 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
     >
       {/* Top Welcome Action Bar */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center glass p-5 rounded-2xl border-indigo-500/15 gap-4">
-        <div>
+        <div className="space-y-1.5">
           <h2 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
             {t.welcomeUser}, {user.companyName}!
           </h2>
-          <p className="text-xs text-indigo-300 mt-1">
+          <p className="text-xs text-indigo-300">
             Running isolated Multi-tenant Space ID: <span className="font-mono text-indigo-400 bg-indigo-950/50 px-2 py-0.5 rounded border border-indigo-500/10">{user.id}</span>
           </p>
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <span
+              className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                accessSummary.tone === 'rose'
+                  ? 'bg-rose-950/60 border-rose-500/35 text-rose-200'
+                  : accessSummary.tone === 'amber'
+                  ? 'bg-amber-950/60 border-amber-500/35 text-amber-200'
+                  : accessSummary.tone === 'indigo'
+                  ? 'bg-indigo-950/60 border-indigo-500/35 text-indigo-200'
+                  : 'bg-emerald-950/60 border-emerald-500/35 text-emerald-200'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>{activeLang === 'ur' ? 'مقررہ وقت:' : 'Allotted Time:'}</span>
+              <span className="font-mono font-black text-white">{accessSummary.remainingText}</span>
+            </span>
+            {accessSummary.hasSpecificExpiry && (
+              <span className="text-[10px] font-mono text-slate-300 bg-slate-900/70 border border-white/10 px-2 py-1 rounded-lg">
+                {activeLang === 'ur' ? 'میعاد:' : 'Valid until:'} {accessSummary.validUntilText}
+              </span>
+            )}
+            {accessSummary.dailyHoursText && (
+              <span className="text-[10px] font-mono text-cyan-300 bg-cyan-950/40 border border-cyan-500/25 px-2 py-1 rounded-lg">
+                🕒 {accessSummary.dailyHoursText}
+              </span>
+            )}
+          </div>
         </div>
         <div className="flex flex-wrap gap-2 items-center">
+          {onOpenProfitLossAdvisor && (
+            <button
+              type="button"
+              onClick={onOpenProfitLossAdvisor}
+              className={`flex items-center gap-1.5 text-xs font-bold px-3.5 py-2.5 rounded-xl cursor-pointer shadow-lg transition border ${
+                isPlAdvisorDisabled
+                  ? 'bg-slate-800/80 hover:bg-indigo-600 border-slate-700 text-slate-200 hover:text-white'
+                  : stats.profit < 0
+                  ? 'bg-rose-950/60 hover:bg-rose-900/80 border-rose-500/40 text-rose-200'
+                  : 'bg-emerald-950/60 hover:bg-emerald-900/80 border-emerald-500/40 text-emerald-200'
+              }`}
+              title={isPlAdvisorDisabled ? 'Activate Profit / Loss Popup Alert' : 'View Profit / Loss Status & Action Plan'}
+            >
+              {stats.profit < 0 ? (
+                <TrendingDown className="w-4 h-4 text-rose-400" />
+              ) : (
+                <TrendingUp className="w-4 h-4 text-emerald-400" />
+              )}
+              <span>{isPlAdvisorDisabled ? 'Activate P&L Alert' : 'Profit / Loss Advisor'}</span>
+            </button>
+          )}
+
           <button
             onClick={() => setShowResetModal(true)}
             className="flex items-center gap-1.5 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-550/25 hover:border-rose-500 text-rose-300 hover:text-white text-xs font-bold px-4 py-2.5 rounded-xl cursor-pointer shadow-lg transition"
@@ -181,6 +276,22 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
         </div>
       </div>
 
+      {resetBanner && (
+        <div className="p-3.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-xs font-bold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{resetBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setResetBanner('')}
+            className="text-emerald-300 hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* KPI Stats Block Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Total Sales KPI */}
@@ -191,14 +302,21 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
           title="Click to view full sales details & records"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-emerald-500/5 rounded-full blur-2xl" />
-          <div className="space-y-1">
+          <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-1">
               <span className="text-xs text-indigo-200/60 font-semibold uppercase tracking-wider">{t.totalSales}</span>
               <span className="text-[9px] text-indigo-400 bg-indigo-950/60 px-1 py-0.2 rounded border border-indigo-900 border-dashed group-hover:bg-indigo-900 group-hover:text-white transition-colors">{t.details || 'Details'}</span>
             </div>
             <div className="text-2xl font-black text-white">{formatMoney(stats.totalSales)}</div>
+            <p className="text-[10px] font-mono text-slate-400 truncate">
+              <span className="text-emerald-400">{activeLang === 'ur' ? 'وصول' : 'Paid'}: {formatMoney(stats.collectedSales ?? stats.totalSales)}</span>
+              {' • '}
+              <span className={(stats.pendingReceivables ?? 0) > 0 ? 'text-amber-400' : 'text-slate-500'}>
+                {activeLang === 'ur' ? 'باقی' : 'Due'}: {formatMoney(stats.pendingReceivables ?? 0)}
+              </span>
+            </p>
           </div>
-          <div className="p-3 bg-indigo-500/10 rounded-xl text-indigo-400 group-hover:bg-indigo-500/20 transition-all">
+          <div className="p-3 bg-indigo-500/10 rounded-xl text-indigo-400 group-hover:bg-indigo-500/20 transition-all shrink-0">
             <TrendingUp className="w-5 h-5 group-hover:scale-110 transition-transform" />
           </div>
         </motion.div>
@@ -227,27 +345,35 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
         <motion.div 
           variants={itemVariants} 
           onClick={() => openDetailModal('kpi_profit', null)}
-          className="glass p-5 rounded-2xl border-l-4 flex items-center justify-between shadow-xl relative overflow-hidden group hover:scale-[1.03] transition-all duration-300 cursor-pointer"
-          style={{ 
-            borderLeftColor: stats.profit >= 0 ? '#10b981' : '#f43f5e',
-          }}
-          title="Click to view Profit & Loss ledger summary statement"
+          className={`glass p-5 rounded-2xl border-l-4 flex items-center justify-between gap-3 shadow-xl relative overflow-hidden group hover:scale-[1.03] transition-all duration-300 cursor-pointer ${
+            stats.profit >= 0 ? 'border-l-emerald-500' : 'border-l-rose-500'
+          }`}
+          title="Click to view full Profit & Loss ledger summary statement"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-indigo-500/5 rounded-full blur-2xl" />
-          <div className="space-y-1">
-            <div className="flex items-center gap-1">
+          <div className="space-y-1 min-w-0 flex-1">
+            <div className="flex items-center gap-1 flex-wrap">
               <span className="text-xs text-indigo-200/60 font-semibold uppercase tracking-wider">{t.netProfit}</span>
-              <span className={`text-[9px] px-1 py-0.2 rounded border border-dashed transition-colors ${
+              <span className={`text-[9px] px-1.5 py-0.2 rounded border border-dashed transition-colors ${
                 stats.profit >= 0 
-                  ? 'text-emerald-450 bg-emerald-950/60 border-emerald-900 group-hover:bg-emerald-900 group-hover:text-white' 
-                  : 'text-rose-450 bg-rose-950/60 border-rose-900 group-hover:bg-rose-900 group-hover:text-white'
+                  ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800 group-hover:bg-emerald-900 group-hover:text-white' 
+                  : 'text-rose-400 bg-rose-950/60 border-rose-800 group-hover:bg-rose-900 group-hover:text-white'
               }`}>{t.details || 'Details'}</span>
             </div>
-            <div className={`text-2xl font-black ${stats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {formatMoney(stats.profit)}
+            <div className={`text-xl sm:text-2xl font-black break-words ${stats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {stats.profit < 0 ? `-${formatMoney(Math.abs(stats.profit))}` : formatMoney(stats.profit)}
             </div>
+            <p className="text-[10px] font-mono text-slate-400">
+              <span className={stats.profit >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                {stats.profit > 0.01 ? 'IN PROFIT' : stats.profit < -0.01 ? 'IN LOSS' : 'BREAK-EVEN'}
+              </span>
+              {' • '}
+              <span>
+                {stats.totalSales > 0 ? ((stats.profit / stats.totalSales) * 100).toFixed(1) : (stats.totalExpenses > 0 ? '-100.0' : '0.0')}% margin
+              </span>
+            </p>
           </div>
-          <div className={`p-3 rounded-xl transition-all ${
+          <div className={`p-3 rounded-xl transition-all shrink-0 ${
             stats.profit >= 0 
               ? 'bg-emerald-500/10 text-emerald-400 group-hover:bg-emerald-500/20' 
               : 'bg-rose-500/10 text-rose-400 group-hover:bg-rose-500/20'
@@ -274,6 +400,67 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
           <div className="p-3 bg-blue-500/10 rounded-xl text-blue-400 group-hover:bg-blue-500/20 transition-all">
             <Users className="w-5 h-5 group-hover:scale-110 transition-transform" />
           </div>
+        </motion.div>
+      </div>
+
+      {/* Invoicing & Receivables Live Sync Summary Row */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <motion.div
+          variants={itemVariants}
+          onClick={() => onNavigate('invoices')}
+          className="glass px-4 py-3.5 rounded-2xl border border-indigo-500/15 hover:border-indigo-400/40 flex items-center justify-between gap-3 cursor-pointer transition"
+        >
+          <div>
+            <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+              {activeLang === 'ur' ? 'کل انوائس بلنگ' : 'Total Invoiced Billed'}
+            </span>
+            <span className="text-base font-black text-white font-mono">
+              {formatMoney(stats.totalInvoiced ?? 0)}
+            </span>
+          </div>
+          <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded-lg bg-indigo-950/60 border border-indigo-500/30 text-indigo-300">
+            {stats.invoiceCount ?? allInvoicesRaw.length} {activeLang === 'ur' ? 'انوائسز' : 'Invoices'}
+          </span>
+        </motion.div>
+
+        <motion.div
+          variants={itemVariants}
+          onClick={() => openDetailModal('kpi_sales', null)}
+          className="glass px-4 py-3.5 rounded-2xl border border-emerald-500/20 hover:border-emerald-400/40 flex items-center justify-between gap-3 cursor-pointer transition"
+        >
+          <div>
+            <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+              {activeLang === 'ur' ? 'وصول شدہ رقم (کیش / بینک)' : 'Collected (Cash & Bank)'}
+            </span>
+            <span className="text-base font-black text-emerald-400 font-mono">
+              {formatMoney(stats.collectedSales ?? stats.totalSales)}
+            </span>
+          </div>
+          <span className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-500/30 text-emerald-300">
+            {activeLang === 'ur' ? 'نقد / بینک' : 'Settled'}
+          </span>
+        </motion.div>
+
+        <motion.div
+          variants={itemVariants}
+          onClick={() => openDetailModal('kpi_receivables', null)}
+          className="glass px-4 py-3.5 rounded-2xl border border-amber-500/25 hover:border-amber-400/50 flex items-center justify-between gap-3 cursor-pointer transition"
+        >
+          <div>
+            <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+              {activeLang === 'ur' ? 'واجب الوصول / ادھار (Due)' : 'Pending Receivables (Unpaid)'}
+            </span>
+            <span className={`text-base font-black font-mono ${(stats.pendingReceivables ?? 0) > 0 ? 'text-amber-400' : 'text-slate-300'}`}>
+              {formatMoney(stats.pendingReceivables ?? 0)}
+            </span>
+          </div>
+          <span className={`text-[10px] font-mono font-bold px-2.5 py-1 rounded-lg border ${
+            (stats.unpaidInvoiceCount ?? 0) > 0
+              ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
+              : 'bg-slate-900 border-white/10 text-slate-400'
+          }`}>
+            {stats.unpaidInvoiceCount ?? 0} {activeLang === 'ur' ? 'بقایا' : 'Unpaid'}
+          </span>
         </motion.div>
       </div>
 
@@ -390,9 +577,11 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                         ? 'bg-emerald-950/60 border border-emerald-500/30 text-emerald-400' 
                         : inv.status === 'unpaid' 
                         ? 'bg-yellow-950/60 border border-yellow-500/30 text-yellow-500' 
+                        : inv.status === 'normal'
+                        ? 'bg-indigo-950/60 border border-indigo-500/30 text-indigo-300'
                         : 'bg-red-950/60 border border-red-500/30 text-red-500'
                     }`}>
-                      {t[inv.status]}
+                      {inv.status === 'normal' ? (t.normal || 'Normal') : t[inv.status]}
                     </span>
                   </div>
                 </div>
@@ -609,11 +798,11 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
 
       {/* Interactive Detail Popup Cards Overlay Modal (Dashboard me Kisi bhi cheez par click krny se uski details Ani chahye) */}
       {detailModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-950 border border-slate-800 rounded-2xl w-full max-w-2xl text-slate-200 shadow-2xl relative overflow-hidden flex flex-col max-h-[85vh] animate-in fade-in zoom-in-95 duration-250">
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl w-full max-w-2xl text-slate-200 shadow-2xl relative overflow-hidden flex flex-col max-h-[88vh] animate-in fade-in zoom-in-95 duration-250">
             
             {/* Modal Header */}
-            <div className="flex justify-between items-center px-6 py-4 bg-slate-900 border-b border-slate-850">
+            <div className="flex justify-between items-center px-4 sm:px-6 py-4 bg-slate-900 border-b border-slate-850 shrink-0">
               <div className="flex items-center gap-2">
                 <span className="text-indigo-400 font-semibold p-1.5 bg-indigo-950/50 border border-indigo-900/30 rounded-xl">
                   {detailModal.type === 'sale' && <ShoppingBag className="w-4 h-4 text-emerald-400" />}
@@ -623,6 +812,7 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                   {detailModal.type === 'kpi_expenses' && <TrendingDown className="w-4 h-4 text-rose-400" />}
                   {detailModal.type === 'kpi_profit' && <DollarSign className="w-4 h-4 text-yellow-400" />}
                   {detailModal.type === 'kpi_customers' && <Users className="w-4 h-4 text-blue-400" />}
+                  {detailModal.type === 'kpi_receivables' && <FileText className="w-4 h-4 text-amber-400" />}
                   {detailModal.type === 'best_seller' && <Award className="w-4 h-4 text-yellow-500" />}
                 </span>
                 <h3 className="font-extrabold text-white text-xs sm:text-sm uppercase tracking-wide">
@@ -633,6 +823,7 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                   {detailModal.type === 'kpi_expenses' && "Total Expense Listing"}
                   {detailModal.type === 'kpi_profit' && "P&L Statement Summary"}
                   {detailModal.type === 'kpi_customers' && "Active Customers Register"}
+                  {detailModal.type === 'kpi_receivables' && "Pending Receivables & Unpaid Invoices"}
                   {detailModal.type === 'best_seller' && "Best Seller Performance Analytics"}
                 </h3>
               </div>
@@ -645,7 +836,7 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
             </div>
 
             {/* Modal Scrollable Body */}
-            <div className="p-6 overflow-y-auto space-y-5 text-xs text-slate-300 leading-relaxed font-sans max-h-[65vh]">
+            <div className="p-4 sm:p-6 overflow-y-auto space-y-5 text-xs text-slate-300 leading-relaxed font-sans flex-1">
               
               {/* Type 1: Sale Details */}
               {detailModal.type === 'sale' && (() => {
@@ -742,15 +933,17 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                           <p className="text-slate-400 text-[10px]">{user.address || "Main Branch Office"}</p>
                         </div>
                         <div className="text-right">
-                          <span className={`px-2 py-0.5 rounded text-[9px] uppercase font-bold border ${
-                            inv.status === 'paid' 
-                              ? 'bg-emerald-950/60 border-emerald-500/30 text-emerald-400' 
-                              : inv.status === 'unpaid' 
-                              ? 'bg-yellow-950/60 border-yellow-500/30 text-yellow-500' 
-                              : 'bg-red-950/60 border-red-500/30 text-red-500'
-                          }`}>
-                            {inv.status}
-                          </span>
+                          {inv.status !== 'normal' && (
+                            <span className={`px-2 py-0.5 rounded text-[9px] uppercase font-bold border ${
+                              inv.status === 'paid' 
+                                ? 'bg-emerald-950/60 border-emerald-500/30 text-emerald-400' 
+                                : inv.status === 'unpaid' 
+                                ? 'bg-yellow-950/60 border-yellow-500/30 text-yellow-500' 
+                                : 'bg-red-950/60 border-red-500/30 text-red-500'
+                            }`}>
+                              {inv.status}
+                            </span>
+                          )}
                           <p className="text-slate-400 text-[10px] mt-2">Placed: {inv.date}</p>
                           <p className="text-rose-450 text-[10.5px] font-semibold">Due: {inv.dueDate}</p>
                         </div>
@@ -758,7 +951,9 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
 
                       {/* Customer Bill To */}
                       <div className="bg-slate-950/40 border border-slate-850 p-3 rounded-xl">
-                        <p className="text-slate-500 text-[9px] uppercase tracking-wider">BILLED TO CUSTOMER (بل کردہ کسٹمر):</p>
+                        <p className="text-slate-500 text-[9px] uppercase tracking-wider">
+                          {activeLang === 'ur' ? 'بل بنام کسٹمر:' : activeLang === 'ar' ? 'الفاتورة إلى العميل:' : 'BILLED TO CUSTOMER:'}
+                        </p>
                         <p className="text-slate-200 font-extrabold text-[12px] mt-0.5">{inv.customerName}</p>
                         <p className="text-slate-400 text-[10px] mt-1">Customer ID Ref: {inv.customerId}</p>
                       </div>
@@ -809,7 +1004,7 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                           </div>
                           {inv.discount > 0 && (
                             <div className="flex justify-between text-rose-300 items-center">
-                              <span>Discount (ڈسکاؤنٹ):</span>
+                              <span>{t.discount}:</span>
                               <span className="font-mono text-rose-400">-{formatMoney(inv.discount)}</span>
                             </div>
                           )}
@@ -822,7 +1017,9 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
 
                       {inv.notes && (
                         <div className="border-t border-slate-800 pt-3">
-                          <p className="text-slate-500 text-[10px] uppercase">Notes & Terms (شرائط):</p>
+                          <p className="text-slate-500 text-[10px] uppercase">
+                            {activeLang === 'ur' ? 'نوٹس اور شرائط:' : activeLang === 'ar' ? 'الشروط والملاحظات:' : 'Notes & Terms:'}
+                          </p>
                           <div className="text-slate-400 mt-1 italic leading-normal bg-slate-950/40 p-2.5 rounded border border-slate-850">{inv.notes}</div>
                         </div>
                       )}
@@ -936,7 +1133,7 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
 
               {/* Type 4: Total Sales KPI detailing list */}
               {detailModal.type === 'kpi_sales' && (() => {
-                const rawSalesList = getSales(user.id);
+                const rawSalesList = combinedSalesList;
                 const filteredSales = rawSalesList.filter(s => 
                   s.customerName.toLowerCase().includes(searchQuery.toLowerCase()) ||
                   (s.description || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -1110,62 +1307,324 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
 
               {/* Type 6: KPI Net Profit statement */}
               {detailModal.type === 'kpi_profit' && (() => {
-                const totalIncome = stats.totalSales;
-                const totalCost = stats.totalExpenses;
-                const marginPercentage = totalIncome > 0 ? ((stats.profit / totalIncome) * 100).toFixed(1) : '0';
-                
+                const totalIncome = Number(stats.totalSales) || 0;
+                const totalCost = Number(stats.totalExpenses) || 0;
+                const netProfitVal = Number(stats.profit) || 0;
+                const collectedSalesVal = Number(stats.collectedSales ?? stats.totalSales) || 0;
+                const pendingDueVal = Number(stats.pendingReceivables) || 0;
+                const totalInvoicedVal = Number(stats.totalInvoiced) || 0;
+                const isLoss = netProfitVal < -0.01;
+                const isProfit = netProfitVal > 0.01;
+                const marginPercentage =
+                  totalIncome > 0
+                    ? ((netProfitVal / totalIncome) * 100).toFixed(1)
+                    : totalCost > 0
+                    ? '-100.0'
+                    : '0.0';
+
+                const expensesList = getExpenses(user.id);
+                const purchasesList = getPurchases(user.id);
+                const productsList = getProducts(user.id);
+                const totalPurchasesCost = purchasesList.reduce(
+                  (sum, p) => sum + (Number(p.totalCost) || 0),
+                  0
+                );
+                const stockCostValue = productsList.reduce(
+                  (sum, p) =>
+                    sum + Math.max(0, Number(p.stock) || 0) * Math.max(0, Number(p.cost) || 0),
+                  0
+                );
+
+                const expenseCategories: Record<string, { amount: number; count: number }> = {};
+                expensesList.forEach((exp) => {
+                  const cat = (exp.category || 'General Expenses').trim();
+                  if (!expenseCategories[cat]) {
+                    expenseCategories[cat] = { amount: 0, count: 0 };
+                  }
+                  expenseCategories[cat].amount += Number(exp.amount) || 0;
+                  expenseCategories[cat].count += 1;
+                });
+                const sortedCategories = Object.entries(expenseCategories).sort(
+                  (a, b) => b[1].amount - a[1].amount
+                );
+
+                const incomeEntries = [...combinedSalesList].reverse();
+                const expenseEntries = [...expensesList].reverse();
+
                 return (
                   <div className="space-y-4">
-                    <div className="bg-slate-900 border border-slate-850 p-4 rounded-xl space-y-3.5">
-                      <h4 className="font-black text-white text-xs uppercase tracking-wider text-slate-400">Ledger P&L Balance Sheet</h4>
-                      
-                      <div className="space-y-2 divide-y divide-slate-850">
-                        <div className="flex justify-between items-center py-2">
-                          <span className="text-slate-400 font-medium">Total Revenue (Gross Receipts):</span>
-                          <span className="text-white font-mono font-black text-base">{formatMoney(totalIncome)}</span>
+                    {/* Top 3 Untruncated Highlight Cards */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="bg-slate-900 border border-slate-800 p-3.5 rounded-xl">
+                        <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                          Total Sales / Revenue
+                        </span>
+                        <span className="text-base font-black text-white font-mono mt-1 block break-words">
+                          {formatMoney(totalIncome)}
+                        </span>
+                        <span className="text-[10px] text-slate-500 mt-0.5 block">
+                          {combinedSalesList.length} income records
+                        </span>
+                      </div>
+
+                      <div className="bg-slate-900 border border-slate-800 p-3.5 rounded-xl">
+                        <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                          Total Expenses
+                        </span>
+                        <span className="text-base font-black text-rose-400 font-mono mt-1 block break-words">
+                          -{formatMoney(totalCost)}
+                        </span>
+                        <span className="text-[10px] text-slate-500 mt-0.5 block">
+                          {expensesList.length} logged expenses
+                        </span>
+                      </div>
+
+                      <div
+                        className={`p-3.5 rounded-xl border ${
+                          isLoss
+                            ? 'bg-rose-950/40 border-rose-500/40'
+                            : isProfit
+                            ? 'bg-emerald-950/40 border-emerald-500/40'
+                            : 'bg-indigo-950/40 border-indigo-500/40'
+                        }`}
+                      >
+                        <span className="text-[10px] uppercase font-bold text-slate-300 block">
+                          {isLoss ? 'Net Loss' : isProfit ? 'Net Profit' : 'Break-Even'} ({marginPercentage}%)
+                        </span>
+                        <span
+                          className={`text-base font-black font-mono mt-1 block break-words ${
+                            isLoss
+                              ? 'text-rose-400'
+                              : isProfit
+                              ? 'text-emerald-400'
+                              : 'text-indigo-300'
+                          }`}
+                        >
+                          {isLoss ? '-' : isProfit ? '+' : ''}
+                          {formatMoney(Math.abs(netProfitVal))}
+                        </span>
+                        <span className="text-[10px] text-slate-400 mt-0.5 block">
+                          Sales minus Expenses
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Complete Ledger Balance Sheet */}
+                    <div className="bg-slate-900 border border-slate-850 p-4 rounded-xl space-y-3">
+                      <div className="flex justify-between items-center gap-2 flex-wrap">
+                        <h4 className="font-black text-xs uppercase tracking-wider text-slate-300">
+                          Ledger P&amp;L Complete Breakdown
+                        </h4>
+                        <span
+                          className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                            isLoss
+                              ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                              : isProfit
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
+                          }`}
+                        >
+                          {isLoss ? 'IN LOSS' : isProfit ? 'IN PROFIT' : 'BREAK-EVEN'}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1.5 divide-y divide-slate-850">
+                        <div className="flex justify-between items-baseline gap-3 flex-wrap py-2">
+                          <span className="text-slate-400 font-medium">
+                            Total Revenue (Gross Sales + Invoices):
+                          </span>
+                          <span className="text-white font-mono font-black text-sm">
+                            {formatMoney(totalIncome)}
+                          </span>
                         </div>
-                        <div className="flex justify-between items-center py-2">
-                          <span className="text-slate-400 font-medium">Minus Total Operating Expenses:</span>
-                          <span className="text-rose-400 font-mono font-bold text-sm">-{formatMoney(totalCost)}</span>
+                        <div className="flex justify-between items-baseline gap-3 flex-wrap py-2">
+                          <span className="text-slate-400 font-medium">
+                            Cash / Bank Collected:
+                          </span>
+                          <span className="text-emerald-400 font-mono font-bold text-xs">
+                            {formatMoney(collectedSalesVal)}
+                          </span>
                         </div>
-                        <div className="flex justify-between items-center py-3">
-                          <span className="text-white font-extrabold">Net Operating Surplus profit:</span>
-                          <span className={`font-mono font-black text-lg ${stats.profit >= 0 ? 'text-emerald-400' : 'text-rose-405'}`}>
-                            {formatMoney(stats.profit)}
+                        <div className="flex justify-between items-baseline gap-3 flex-wrap py-2">
+                          <span className="text-slate-400 font-medium">
+                            Pending Receivables ({stats.unpaidInvoiceCount ?? 0} unpaid bills):
+                          </span>
+                          <span
+                            className={`font-mono font-bold text-xs ${
+                              pendingDueVal > 0 ? 'text-amber-400' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatMoney(pendingDueVal)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-baseline gap-3 flex-wrap py-2">
+                          <span className="text-slate-400 font-medium">
+                            Total Invoiced Billed ({stats.invoiceCount ?? allInvoicesRaw.length} invoices):
+                          </span>
+                          <span className="text-slate-200 font-mono font-bold text-xs">
+                            {formatMoney(totalInvoicedVal)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-baseline gap-3 flex-wrap py-2">
+                          <span className="text-slate-400 font-medium">
+                            Minus Total Operating Expenses ({expensesList.length} entries):
+                          </span>
+                          <span className="text-rose-400 font-mono font-bold text-sm">
+                            -{formatMoney(totalCost)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-baseline gap-3 flex-wrap py-2">
+                          <span className="text-slate-400 font-medium">
+                            Purchases Logged ({purchasesList.length} orders) • Stock Value:
+                          </span>
+                          <span className="text-indigo-300 font-mono font-bold text-xs">
+                            {formatMoney(totalPurchasesCost)} • {formatMoney(stockCostValue)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-baseline gap-3 flex-wrap py-3">
+                          <span className="text-white font-extrabold text-sm">
+                            {isLoss ? 'Net Operating Loss:' : 'Net Operating Profit:'}
+                          </span>
+                          <span
+                            className={`font-mono font-black text-lg ${
+                              isLoss
+                                ? 'text-rose-400'
+                                : isProfit
+                                ? 'text-emerald-400'
+                                : 'text-indigo-300'
+                            }`}
+                          >
+                            {isLoss ? '-' : isProfit ? '+' : ''}
+                            {formatMoney(Math.abs(netProfitVal))}
                           </span>
                         </div>
                       </div>
 
                       <div className="bg-slate-950 p-3.5 rounded-lg border border-slate-800 text-slate-400">
-                        <p className="text-[10px] uppercase font-bold text-indigo-400">Aggregate Operating Margin Value:</p>
+                        <p className="text-[10px] uppercase font-bold text-indigo-400">
+                          Aggregate Operating Margin Value:
+                        </p>
                         <p className="text-[11.5px] leading-relaxed mt-1">
-                          Your business domain operates at a net profit margin capacity of <strong className="text-white font-mono text-xs">{marginPercentage}%</strong>. Keep operating expenses low to optimize net cash return. 
+                          Your business currently has a net {isLoss ? 'loss' : 'profit'} margin of{' '}
+                          <strong className="text-white font-mono text-xs">{marginPercentage}%</strong>
+                          {pendingDueVal > 0
+                            ? ` with ${formatMoney(pendingDueVal)} still pending in customer receivables.`
+                            : '.'}
                         </p>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <div className="bg-[#0b101c]/90 border border-slate-900 p-3.5 rounded-xl">
-                        <span className="text-[9px] uppercase tracking-wider font-bold text-emerald-400 block pb-1 border-b border-white/5">🏆 Income Stream Highs</span>
-                        {getSales(user.id).slice(-3).reverse().map((s, i) => (
-                          <div key={i} className="flex justify-between text-[10px] pt-1.5">
-                            <span className="truncate text-slate-350 max-w-[120px]">{s.customerName}</span>
-                            <span className="text-emerald-400 font-mono font-bold">{formatMoney(s.amount)}</span>
-                          </div>
-                        ))}
+                    {/* Expense Breakdown by Category */}
+                    {sortedCategories.length > 0 && (
+                      <div className="bg-slate-900 border border-slate-850 p-4 rounded-xl space-y-2">
+                        <h5 className="text-[10px] uppercase tracking-wider font-black text-rose-300">
+                          Expense Breakdown by Category
+                        </h5>
+                        <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                          {sortedCategories.map(([cat, info]) => {
+                            const pct =
+                              totalCost > 0 ? ((info.amount / totalCost) * 100).toFixed(1) : '0.0';
+                            return (
+                              <div
+                                key={cat}
+                                className="flex justify-between items-baseline gap-3 text-[11px] py-1 border-b border-white/5 last:border-b-0"
+                              >
+                                <span className="text-slate-200 break-words">
+                                  {cat}{' '}
+                                  <span className="text-slate-500 font-mono">
+                                    ({info.count} • {pct}%)
+                                  </span>
+                                </span>
+                                <span className="text-rose-400 font-mono font-bold shrink-0">
+                                  -{formatMoney(info.amount)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                      <div className="bg-[#0b101c]/90 border border-slate-900 p-3.5 rounded-xl">
-                        <span className="text-[9px] uppercase tracking-wider font-bold text-rose-450 block pb-1 border-b border-white/5 font-semibold">💸 Expense Outflows</span>
-                        {getExpenses(user.id).slice(-3).reverse().map((e, i) => (
-                          <div key={i} className="flex justify-between text-[10px] pt-1.5">
-                            <span className="truncate text-slate-350 max-w-[120px]">{e.recipient}</span>
-                            <span className="text-rose-400 font-mono font-bold">-{formatMoney(e.amount)}</span>
+                    )}
+
+                    {/* Detailed Income & Expense Streams (Full Names & Full Figures) */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="bg-[#0b101c]/90 border border-slate-900 p-3.5 rounded-xl space-y-2">
+                        <span className="text-[9.5px] uppercase tracking-wider font-bold text-emerald-400 block pb-1.5 border-b border-white/5">
+                          🏆 Income Stream ({incomeEntries.length})
+                        </span>
+                        {incomeEntries.length === 0 ? (
+                          <p className="text-[10.5px] text-slate-500 italic py-2">
+                            No income entries recorded yet.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                            {incomeEntries.slice(0, 15).map((s, i) => (
+                              <div
+                                key={s.id || i}
+                                className="flex justify-between items-start gap-2 text-[10.5px] py-1 border-b border-white/5 last:border-b-0"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <span className="text-slate-200 font-semibold block break-words">
+                                    {s.customerName}
+                                  </span>
+                                  <span className="text-[9.5px] text-slate-500 block">
+                                    {s.date} • {s.description || s.category}
+                                  </span>
+                                </div>
+                                <span className="text-emerald-400 font-mono font-bold shrink-0 whitespace-nowrap">
+                                  +{formatMoney(s.amount)}
+                                </span>
+                              </div>
+                            ))}
                           </div>
-                        ))}
+                        )}
+                      </div>
+
+                      <div className="bg-[#0b101c]/90 border border-slate-900 p-3.5 rounded-xl space-y-2">
+                        <span className="text-[9.5px] uppercase tracking-wider font-bold text-rose-400 block pb-1.5 border-b border-white/5">
+                          💸 Expense Outflows ({expenseEntries.length})
+                        </span>
+                        {expenseEntries.length === 0 ? (
+                          <p className="text-[10.5px] text-slate-500 italic py-2">
+                            No expense entries recorded yet.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                            {expenseEntries.slice(0, 15).map((e, i) => (
+                              <div
+                                key={e.id || i}
+                                className="flex justify-between items-start gap-2 text-[10.5px] py-1 border-b border-white/5 last:border-b-0"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <span className="text-slate-200 font-semibold block break-words">
+                                    {e.recipient}
+                                  </span>
+                                  <span className="text-[9.5px] text-slate-500 block">
+                                    {e.date} • {e.category}
+                                  </span>
+                                </div>
+                                <span className="text-rose-400 font-mono font-bold shrink-0 whitespace-nowrap">
+                                  -{formatMoney(e.amount)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
 
-                    <div className="flex justify-end pt-2">
+                    <div className="flex flex-wrap justify-end gap-2 pt-2">
+                      {onOpenProfitLossAdvisor && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDetailModal(null);
+                            onOpenProfitLossAdvisor();
+                          }}
+                          className="px-4 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-xl font-bold cursor-pointer transition text-xs"
+                        >
+                          Profit / Loss Advisor
+                        </button>
+                      )}
                       <button 
                         onClick={() => {
                           setDetailModal(null);
@@ -1240,7 +1699,7 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                                     ? 'bg-rose-950/60 border border-rose-500/20 text-rose-450' 
                                     : 'bg-emerald-950/60 border border-emerald-500/20 text-emerald-400'
                                 }`}>
-                                  {isBlocked ? 'Blocked (معطل)' : 'Active (سرگرم)'}
+                                  {isBlocked ? (activeLang === 'ur' ? 'معطل' : activeLang === 'ar' ? 'محظور' : 'Blocked') : (activeLang === 'ur' ? 'سرگرم' : activeLang === 'ar' ? 'نشط' : 'Active')}
                                 </span>
                               </div>
 
@@ -1269,6 +1728,79 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                         className="px-4 py-2 bg-slate-900 border border-slate-800 hover:bg-slate-850 text-indigo-400 rounded-xl font-bold cursor-pointer transition text-xs"
                       >
                         Adjust Customer Accounts
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Type 7b: Pending Receivables & Unpaid Invoices */}
+              {detailModal.type === 'kpi_receivables' && (() => {
+                const unpaidList = allInvoicesRaw.filter(inv => {
+                  if (inv.status === 'paid' || inv.status === 'normal') return false;
+                  const paid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+                  const due = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, (Number(inv.total) || 0) - paid);
+                  return due > 0 || inv.status === 'unpaid' || inv.status === 'overdue';
+                }).reverse();
+
+                return (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-3 gap-2.5 bg-slate-900 border border-slate-800 p-3.5 rounded-xl text-center">
+                      <div>
+                        <p className="text-[9px] text-slate-500 uppercase font-black">Unpaid Invoices</p>
+                        <p className="text-white text-sm font-extrabold">{unpaidList.length}</p>
+                      </div>
+                      <div>
+                        <p className="text-[9px] text-slate-500 uppercase font-black">Pending Due</p>
+                        <p className="text-amber-400 text-sm font-black">{formatMoney(stats.pendingReceivables ?? 0)}</p>
+                      </div>
+                      <div>
+                        <p className="text-[9px] text-slate-500 uppercase font-black">Collected Total</p>
+                        <p className="text-emerald-400 text-sm font-black">{formatMoney(stats.collectedSales ?? stats.totalSales)}</p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 max-h-[38vh] overflow-y-auto pr-1">
+                      {unpaidList.length === 0 ? (
+                        <p className="text-center py-6 text-slate-500 italic">No unpaid or pending receivables found.</p>
+                      ) : (
+                        unpaidList.map(inv => {
+                          const paid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+                          const due = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, inv.total - paid);
+                          return (
+                            <div
+                              key={inv.id}
+                              onClick={() => openDetailModal('invoice', inv)}
+                              className="bg-slate-900/50 hover:bg-slate-950 border border-slate-850 rounded-xl p-3 flex justify-between items-center hover:border-amber-500/40 cursor-pointer transition"
+                            >
+                              <div className="space-y-0.5">
+                                <p className="font-extrabold text-white text-xs flex items-center gap-2">
+                                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950 border border-white/10 text-indigo-300">{inv.invoiceNumber}</span>
+                                  <span>{inv.customerName}</span>
+                                </p>
+                                <p className="text-[10px] text-slate-400">
+                                  Total: {formatMoney(inv.total)} • Paid: {formatMoney(paid)} • Due: {inv.dueDate || inv.date}
+                                </p>
+                              </div>
+                              <div className="text-right">
+                                <p className="text-amber-400 font-black font-mono text-xs">{formatMoney(due)}</p>
+                                <span className="text-[9px] uppercase font-bold text-amber-300">{inv.status}</span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div className="flex justify-end pt-2 border-t border-slate-850/40">
+                      <button
+                        onClick={() => {
+                          setDetailModal(null);
+                          onNavigate('invoices');
+                        }}
+                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold cursor-pointer transition text-xs"
+                      >
+                        Manage & Collect Invoices
                       </button>
                     </div>
                   </div>
@@ -1356,7 +1888,7 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
                 onClick={() => setDetailModal(null)} 
                 className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-750 text-slate-200 rounded-lg hover:text-white transition duration-150 cursor-pointer font-bold border border-slate-700"
               >
-                Close (بند کریں)
+                {t.close || 'Close'}
               </button>
             </div>
 
@@ -1367,10 +1899,15 @@ export default function Dashboard({ user, stats, onNavigate, language }: Dashboa
       {/* Wipe Data Safety Check Portal */}
       <ConfirmModal
         isOpen={showResetModal}
-        onClose={() => setShowResetModal(null as any)}
+        onClose={() => setShowResetModal(false)}
         onConfirm={handleResetConfirm}
-        title="Reset Tenant Ledger Ledger?"
-        message="This is a highly dangerous operation! This will permanently delete ALL registered customers, product listings, sales revenue sheets, supplier purchase logs, operations expenses, and dynamic generated invoices for your tenant workspace. Click Confirm or Reset below to wipe clean."
+        title={activeLang === 'ur' ? `صرف "${user.companyName}" کا ڈیٹا ری سیٹ کریں؟` : `Reset Only "${user.companyName}"?`}
+        message={
+          activeLang === 'ur'
+            ? `یہ عمل صرف آپ کے ٹیننٹ (${user.companyName} - ID: ${user.id}) کے کسٹمرز، پروڈکٹس، سیلز، خریداری، اخراجات اور انوائسز کو صاف کرے گا۔ کسی دوسرے ٹیننٹ یا اکاؤنٹ کا ڈیٹا حذف نہیں ہوگا۔`
+            : `This will permanently delete customers, products, sales, purchases, expenses, and invoices ONLY for your tenant "${user.companyName}" (${user.id}). All other tenants remain completely safe and untouched.`
+        }
+        confirmText={t.resetLedger || 'Reset Ledger'}
         language={activeLang}
       />
     </motion.div>

@@ -12,8 +12,8 @@ interface InventoryModuleProps {
 }
 
 export default function InventoryModule({ user, onRefreshStats, onNavigate }: InventoryModuleProps) {
-  const t = translations[user.language];
-  const symbol = currencySymbols[user.currency];
+  const t = translations[user.language] || translations.en;
+  const symbol = currencySymbols[user.currency] || '$';
 
   const [products, setProducts] = useState<Product[]>(() => getProducts(user.id));
   const [searchTerm, setSearchTerm] = useState('');

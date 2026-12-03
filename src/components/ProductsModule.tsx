@@ -12,8 +12,8 @@ interface ProductsModuleProps {
 }
 
 export default function ProductsModule({ user, onRefreshStats }: ProductsModuleProps) {
-  const t = translations[user.language];
-  const symbol = currencySymbols[user.currency];
+  const t = translations[user.language] || translations.en;
+  const symbol = currencySymbols[user.currency] || '$';
 
   const [products, setProducts] = useState<Product[]>(() => getProducts(user.id));
   const [searchTerm, setSearchTerm] = useState('');
@@ -363,7 +363,9 @@ export default function ProductsModule({ user, onRefreshStats }: ProductsModuleP
 
             <form onSubmit={handleCreateOrUpdate} className="space-y-4">
               <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-850/80 space-y-1">
-                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Product ID / پروڈکٹ آئی ڈی :</span>
+                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
+                  {user.language === 'ur' ? 'پروڈکٹ آئی ڈی :' : user.language === 'ar' ? 'معرف المنتج :' : 'Product ID :'}
+                </span>
                 <span className="font-mono text-sm font-extrabold text-indigo-400">
                   {editingItem ? editingItem.id : getNextProductId(user.id)}
                 </span>

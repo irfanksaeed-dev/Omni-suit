@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   getTenants, 
   adminUpdateTenant, 
@@ -25,13 +25,20 @@ import {
   revokeCustomInvite,
   deleteCustomInvite,
   clearInactiveCustomInvites,
-  updateCustomInvite,
   adminUpdateTenantAccessTime,
   adminExtendTenantSubscription,
-  adminResetTenantPassword
+  adminResetTenantPassword,
+  adminToggleTenantApproval,
+  adminApproveAllPending,
+  adminUpdateCustomerAccessTime,
+  adminExtendCustomerAccess,
+  adminDeleteCustomerGlobal,
+  isTenantAccessExpired,
+  isCustomerAccessExpired
 } from '../db';
-import { UserTenant, AccessLog, Customer, CustomInvite, Language } from '../types';
-import { getBaseAppUrl, copyTextToClipboard, openExternalLink, buildWhatsAppLink, buildMailtoLink } from '../utils/links';
+import { UserTenant, AccessLog, Customer, CustomInvite, ChatMessage, Language } from '../types';
+import { getBaseAppUrl, copyTextToClipboard, buildWhatsAppLink, buildMailtoLink } from '../utils/links';
+import { lockBackgroundScroll } from '../utils/scrollLock';
 import { 
   Shield, 
   Users, 
@@ -86,14 +93,120 @@ interface AdminModuleProps {
   onImpersonate: (tenant: UserTenant) => void;
 }
 
+const ADMIN_SUPPORT_TEXT: Record<Language, {
+  tabLabel: string;
+  activeChats: (count: number) => string;
+  noThreads: string;
+  youPrefix: string;
+  bannedTag: string;
+  readOnly: string;
+  noMessages: string;
+  adminSender: string;
+  merchantSender: string;
+  replyPlaceholder: string;
+  replySentToast: string;
+  deskTitle: string;
+  deskDesc: string;
+}> = {
+  en: {
+    tabLabel: 'Support Desk',
+    activeChats: (count) => `Active Chats (${count})`,
+    noThreads: 'No registered active threads yet.',
+    youPrefix: 'You: ',
+    bannedTag: 'Tenant Banned',
+    readOnly: 'Read Only',
+    noMessages: 'No messages in this thread yet. Send a reply below to start.',
+    adminSender: 'Irfan (Platform Admin)',
+    merchantSender: 'Merchant Partner',
+    replyPlaceholder: 'Type reply to merchant...',
+    replySentToast: 'Reply message dispatched instantly',
+    deskTitle: 'Live Communication Channels Desk',
+    deskDesc: 'Select a vendor thread on the left pane to commence secure live communication or answer emergency questions.',
+  },
+  ur: {
+    tabLabel: 'سپورٹ ڈیسک',
+    activeChats: (count) => `فعال چیٹس (${count})`,
+    noThreads: 'ابھی تک کوئی سپورٹ چیٹ موجود نہیں ہے۔',
+    youPrefix: 'آپ: ',
+    bannedTag: 'اکاؤنٹ معطل / چیٹ بند',
+    readOnly: 'صرف پڑھنے کے لیے',
+    noMessages: 'اس چیٹ میں ابھی کوئی پیغام نہیں۔ شروع کرنے کے لیے نیچے جواب لکھیں۔',
+    adminSender: 'عرفان (سپر ایڈمن)',
+    merchantSender: 'کاروباری ممبر',
+    replyPlaceholder: 'کاروباری ممبر کو جواب لکھیں...',
+    replySentToast: 'جوابی پیغام فوری روانہ کر دیا گیا',
+    deskTitle: 'لائیو سپورٹ کمیونیکیشن ڈیسک',
+    deskDesc: 'لائیو بات چیت شروع کرنے یا سوالات کا جواب دینے کے لیے بائیں جانب سے کسی ممبر کی چیٹ منتخب کریں۔',
+  },
+  ar: {
+    tabLabel: 'مكتب الدعم',
+    activeChats: (count) => `المحادثات النشطة (${count})`,
+    noThreads: 'لا توجد محادثات مسجلة بعد.',
+    youPrefix: 'أنت: ',
+    bannedTag: 'الحساب محظور',
+    readOnly: 'للقراءة فقط',
+    noMessages: 'لا توجد رسائل في هذه المحادثة بعد. أرسل رداً للبدء.',
+    adminSender: 'عرفان (المشرف العام)',
+    merchantSender: 'الشريك التجاري',
+    replyPlaceholder: 'اكتب رداً للتاجر...',
+    replySentToast: 'تم إرسال الرد فوراً',
+    deskTitle: 'مركز الدعم والتواصل المباشر',
+    deskDesc: 'اختر محادثة من القائمة الجانبية لبدء التواصل الفوري الآمن أو الرد على الاستفسارات.',
+  },
+  bn: {
+    tabLabel: 'সাপোর্ট ডেস্ক',
+    activeChats: (count) => `সক্রিয় চ্যাট (${count})`,
+    noThreads: 'এখনো কোনো সক্রিয় চ্যাট নেই।',
+    youPrefix: 'আপনি: ',
+    bannedTag: 'অ্যাকাউন্ট স্থগিত',
+    readOnly: 'শুধুমাত্র দেখার জন্য',
+    noMessages: 'এই চ্যাটে এখনো কোনো বার্তা নেই। শুরু করতে নিচে উত্তর লিখুন।',
+    adminSender: 'ইরফান (সুপার অ্যাডমিন)',
+    merchantSender: 'ব্যবসায়ী পার্টনার',
+    replyPlaceholder: 'ব্যবসায়ীকে উত্তর লিখুন...',
+    replySentToast: 'উত্তর তাৎক্ষণিকভাবে পাঠানো হয়েছে',
+    deskTitle: 'লাইভ সাপোর্ট কমিউনিকেশন ডেস্ক',
+    deskDesc: 'নিরাপদ লাইভ চ্যাট শুরু করতে বাম দিকের তালিকা থেকে একজন ব্যবসায়ী নির্বাচন করুন।',
+  },
+  hi: {
+    tabLabel: 'सपोर्ट डेस्क',
+    activeChats: (count) => `सक्रिय चैट (${count})`,
+    noThreads: 'अभी तक कोई सक्रिय चैट थ्रेड नहीं है।',
+    youPrefix: 'आप: ',
+    bannedTag: 'खाता प्रतिबंधित',
+    readOnly: 'केवल पढ़ने के लिए',
+    noMessages: 'इस थ्रेड में अभी कोई संदेश नहीं है। शुरू करने के लिए नीचे उत्तर लिखें।',
+    adminSender: 'इरफ़ान (सुपर एडमिन)',
+    merchantSender: 'व्यापार भागीदार',
+    replyPlaceholder: 'व्यापारी को उत्तर लिखें...',
+    replySentToast: 'उत्तर संदेश तुरंत भेज दिया गया',
+    deskTitle: 'लाइव कम्युनिकेशन सपोर्ट डेस्क',
+    deskDesc: 'सुरक्षित लाइव बातचीत शुरू करने के लिए बाईं ओर से किसी व्यापारी की चैट चुनें।',
+  },
+};
+
 export default function AdminModule({ currentUser, onRefreshStats, onImpersonate }: AdminModuleProps) {
+  const supportLang: Language = (currentUser?.language as Language) || 'en';
+  const adminSupportTxt = ADMIN_SUPPORT_TEXT[supportLang] || ADMIN_SUPPORT_TEXT.en;
+  const isSupportRtl = supportLang === 'ur' || supportLang === 'ar';
   const [tenants, setTenants] = useState<UserTenant[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'deactivated' | 'expired'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'active' | 'deactivated' | 'expired'>('all');
+  const [unifiedFilter, setUnifiedFilter] = useState<'all' | 'online' | 'pending' | 'approved' | 'expired' | 'blocked' | 'merchants' | 'customers'>('all');
   const [editingTenant, setEditingTenant] = useState<UserTenant | null>(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [modalError, setModalError] = useState('');
+  const [resetPwdTenant, setResetPwdTenant] = useState<UserTenant | null>(null);
+  const [resetPwdValue, setResetPwdValue] = useState('');
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   // Editing form states (Exhaustive variables control)
   const [editIsActive, setEditIsActive] = useState(true);
@@ -147,8 +260,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
   
   // Real-time admin states for active terminals and multi-threaded chat loops
   const [activeSessions, setActiveSessions] = useState<any[]>([]);
+  const [supportChats, setSupportChats] = useState<ChatMessage[]>(() => getSupportChats());
   const [selectedChatUserEmail, setSelectedChatUserEmail] = useState<string | null>(null);
   const [adminChatText, setAdminChatText] = useState('');
+  const chatFeedEndRef = useRef<HTMLDivElement | null>(null);
   const [copiedSignup, setCopiedSignup] = useState(false);
   const [copiedVisit, setCopiedVisit] = useState(false);
   const [requireApproval, setRequireApproval] = useState<boolean>(() => getRequireAdminApprovalSetting());
@@ -166,8 +281,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
   const [inviteCreating, setInviteCreating] = useState(false);
 
-  // Tenant Access Time & Validity Control Modal states
+  // Tenant & Customer Access Time & Validity Control Modal states
   const [timeModalTenant, setTimeModalTenant] = useState<UserTenant | null>(null);
+  const [timeModalCustomer, setTimeModalCustomer] = useState<Customer | null>(null);
   const [showTimeModal, setShowTimeModal] = useState(false);
   const [timeModalExpiry, setTimeModalExpiry] = useState('');
   const [timeModalIsPermanent, setTimeModalIsPermanent] = useState(false);
@@ -177,19 +293,35 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
   const [timeModalStatus, setTimeModalStatus] = useState<'active' | 'inactive' | 'expired'>('active');
   const [timeModalSubmitting, setTimeModalSubmitting] = useState(false);
 
+  const showFeedbackSuccess = (msg: string, ms = 4000) => {
+    setErrorMsg('');
+    setSuccessMsg(msg);
+    setTimeout(() => setSuccessMsg((prev) => (prev === msg ? '' : prev)), ms);
+  };
+
+  const showFeedbackError = (msg: string, ms = 5000) => {
+    setErrorMsg(msg);
+    setTimeout(() => setErrorMsg((prev) => (prev === msg ? '' : prev)), ms);
+  };
+
   const loadCustomInvitesData = () => {
     setCustomInvites(getCustomInvites());
   };
 
-  const handleGenerateCustomInvite = (e: React.FormEvent) => {
+  const handleGenerateCustomInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteEmail.trim()) {
-      alert("Please enter target email address for this invite.");
+    const cleanEmail = inviteEmail.trim().toLowerCase();
+    if (!cleanEmail) {
+      showFeedbackError("Please enter a valid target email address for this invite.");
+      return;
+    }
+    if (inviteDurationType === 'custom' && !inviteCustomDate) {
+      showFeedbackError("Please select a specific expiry date.");
       return;
     }
     setInviteCreating(true);
     const newInv = createCustomInvite({
-      email: inviteEmail.trim(),
+      email: cleanEmail,
       companyName: inviteCompanyName.trim() || undefined,
       phone: invitePhone.trim() || undefined,
       durationType: inviteDurationType,
@@ -197,11 +329,18 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       allowedHoursStart: inviteHoursStart || undefined,
       allowedHoursEnd: inviteHoursEnd || undefined
     });
+    await pushServerSync().catch(() => {});
     setInviteCreating(false);
     setLastCreatedInvite(newInv);
+    setInviteEmail('');
+    setInviteCompanyName('');
+    setInvitePhone('');
+    setInviteCustomDate('');
+    setInviteHoursStart('');
+    setInviteHoursEnd('');
     loadCustomInvitesData();
-    setSuccessMsg(`⚡ Generated custom direct invite link for "${newInv.email}" (${newInv.durationLabel})!`);
-    setTimeout(() => setSuccessMsg(''), 5000);
+    loadAccessLogsData();
+    showFeedbackSuccess(`⚡ Generated custom direct invite link for "${newInv.email}" (${newInv.durationLabel})!`, 5000);
   };
 
   const handleCopyCustomInviteLink = async (inviteId: string) => {
@@ -209,19 +348,19 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     const success = await copyTextToClipboard(link);
     if (success) {
       setCopiedInviteId(inviteId);
-      setSuccessMsg("✓ Invite link copied to clipboard!");
+      showFeedbackSuccess("✓ Invite link copied to clipboard!", 2500);
       setTimeout(() => {
-        setCopiedInviteId(null);
-        setSuccessMsg('');
+        setCopiedInviteId((prev) => (prev === inviteId ? null : prev));
       }, 2500);
+    } else {
+      showFeedbackError("Could not copy automatically. Please select and copy the link manually.");
     }
   };
 
   const handleRevokeCustomInvite = (inviteId: string) => {
     revokeCustomInvite(inviteId);
     loadCustomInvitesData();
-    setSuccessMsg("🚫 Invite token revoked successfully.");
-    setTimeout(() => setSuccessMsg(''), 3000);
+    showFeedbackSuccess("🚫 Invite token revoked successfully.", 3000);
   };
 
   const handleDeleteCustomInvite = (inviteId: string) => {
@@ -230,78 +369,163 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     if (lastCreatedInvite?.id === inviteId) {
       setLastCreatedInvite(null);
     }
-    setSuccessMsg("🗑️ Invite link deleted permanently from database.");
-    setTimeout(() => setSuccessMsg(''), 3000);
+    showFeedbackSuccess("🗑️ Invite link deleted permanently from database.", 3000);
   };
 
   const handleClearInactiveInvites = () => {
     const count = clearInactiveCustomInvites();
     loadCustomInvitesData();
-    if (lastCreatedInvite && (lastCreatedInvite.status === 'revoked' || (lastCreatedInvite.expiresAt && new Date(lastCreatedInvite.expiresAt).getTime() < Date.now()))) {
+    if (lastCreatedInvite && (lastCreatedInvite.status !== 'active' || (lastCreatedInvite.expiresAt && new Date(lastCreatedInvite.expiresAt).getTime() < Date.now()))) {
       setLastCreatedInvite(null);
     }
-    setSuccessMsg(`🧹 Cleaned up ${count} inactive/expired custom invite link(s).`);
-    setTimeout(() => setSuccessMsg(''), 3000);
+    showFeedbackSuccess(`🧹 Cleaned up ${count} inactive/expired custom invite link(s).`, 3000);
   };
 
   const handleOpenTimeModal = (tenant: UserTenant) => {
+    setModalError('');
+    setTimeModalCustomer(null);
     setTimeModalTenant(tenant);
-    setTimeModalExpiry(tenant.subscriptionExpiry || '');
+    const rawExpiry = tenant.isGuestPass ? (tenant.guestExpiresAt || tenant.subscriptionExpiry || '') : (tenant.subscriptionExpiry || '');
+    setTimeModalExpiry(rawExpiry ? rawExpiry.split('T')[0] : '');
     setTimeModalIsPermanent(!tenant.subscriptionExpiry && !tenant.isGuestPass);
     setTimeModalHoursStart(tenant.allowedHoursStart || '');
     setTimeModalHoursEnd(tenant.allowedHoursEnd || '');
-    setTimeModalSuspendedUntil(tenant.tempSuspendedUntil || '');
-    setTimeModalStatus(tenant.subscriptionStatus || (tenant.isActive !== false ? 'active' : 'inactive'));
+    setTimeModalSuspendedUntil(tenant.tempSuspendedUntil ? tenant.tempSuspendedUntil.split('T')[0] : '');
+    setTimeModalStatus(tenant.isActive === false ? 'inactive' : (tenant.subscriptionStatus || 'active'));
     setShowTimeModal(true);
   };
 
-  const handleQuickExtendTenant = (extension: '24h' | '7d' | '30d' | '90d' | '180d' | '365d' | 'permanent') => {
-    if (!timeModalTenant) return;
-    setTimeModalSubmitting(true);
-    const updated = adminExtendTenantSubscription(timeModalTenant.id, extension);
-    setTimeModalSubmitting(false);
-    if (updated) {
-      setTimeModalTenant(updated);
-      setTimeModalExpiry(updated.subscriptionExpiry || '');
-      setTimeModalIsPermanent(!updated.subscriptionExpiry);
-      setTimeModalStatus('active');
-      loadTenants();
-      setSuccessMsg(`✓ Successfully adjusted access for "${updated.companyName}"! Expiry: ${updated.subscriptionExpiry || 'Permanent / Lifetime'}`);
-      setTimeout(() => setSuccessMsg(''), 4000);
+  const handleOpenCustomerTimeModal = (customer: Customer) => {
+    setModalError('');
+    setTimeModalTenant(null);
+    setTimeModalCustomer(customer);
+    setTimeModalExpiry(customer.accessExpiresAt ? customer.accessExpiresAt.split('T')[0] : '');
+    setTimeModalIsPermanent(!customer.accessExpiresAt);
+    setTimeModalHoursStart('');
+    setTimeModalHoursEnd('');
+    setTimeModalSuspendedUntil('');
+    setTimeModalStatus(customer.isBlocked ? 'inactive' : isCustomerAccessExpired(customer) ? 'expired' : 'active');
+    setShowTimeModal(true);
+  };
+
+  const handleQuickExtendTarget = (extension: '24h' | '7d' | '30d' | '90d' | '180d' | '365d' | 'permanent') => {
+    if (timeModalTenant) {
+      setTimeModalSubmitting(true);
+      const updated = adminExtendTenantSubscription(timeModalTenant.id, extension);
+      setTimeModalSubmitting(false);
+      if (updated) {
+        setTimeModalTenant(updated);
+        setTimeModalExpiry(updated.subscriptionExpiry ? updated.subscriptionExpiry.split('T')[0] : '');
+        setTimeModalIsPermanent(!updated.subscriptionExpiry);
+        setTimeModalStatus('active');
+        loadTenants();
+        onRefreshStats();
+        setSuccessMsg(`✓ Extended access for "${updated.companyName}"! Expiry: ${updated.subscriptionExpiry ? updated.subscriptionExpiry.split('T')[0] : 'Permanent / Lifetime'}`);
+        setTimeout(() => setSuccessMsg(''), 4000);
+      }
+      return;
+    }
+
+    if (timeModalCustomer) {
+      setTimeModalSubmitting(true);
+      const updated = adminExtendCustomerAccess(timeModalCustomer.id, extension);
+      setTimeModalSubmitting(false);
+      if (updated) {
+        setTimeModalCustomer(updated);
+        setTimeModalExpiry(updated.accessExpiresAt ? updated.accessExpiresAt.split('T')[0] : '');
+        setTimeModalIsPermanent(!updated.accessExpiresAt);
+        setTimeModalStatus('active');
+        loadCustomersData();
+        onRefreshStats();
+        setSuccessMsg(`✓ Extended access for "${updated.name}"! Expiry: ${updated.accessExpiresAt ? updated.accessExpiresAt.split('T')[0] : 'Permanent / Lifetime'}`);
+        setTimeout(() => setSuccessMsg(''), 4000);
+      }
+    }
+  };
+
+  const handleInlineQuickExtend = (
+    type: 'merchant' | 'customer',
+    rawId: string,
+    extension: '24h' | '7d' | '30d' | '365d' | 'permanent'
+  ) => {
+    const extLabel = extension === 'permanent' ? 'Permanent / Lifetime' : extension === '365d' ? '+1 Year' : '+' + extension;
+    if (type === 'merchant') {
+      const updated = adminExtendTenantSubscription(rawId, extension);
+      if (updated) {
+        loadTenants();
+        loadAccessLogsData();
+        onRefreshStats();
+        const expText = updated.subscriptionExpiry ? updated.subscriptionExpiry.split('T')[0] : 'Permanent / Lifetime';
+        showFeedbackSuccess(`🔄 Renewed / Extended "${updated.companyName}" (${extLabel}) — New Expiry: ${expText}`);
+      }
+    } else {
+      const updated = adminExtendCustomerAccess(rawId, extension);
+      if (updated) {
+        loadCustomersData();
+        loadAccessLogsData();
+        onRefreshStats();
+        const expText = updated.accessExpiresAt ? updated.accessExpiresAt.split('T')[0] : 'Permanent / Lifetime';
+        showFeedbackSuccess(`🔄 Renewed / Extended "${updated.name}" (${extLabel}) — New Expiry: ${expText}`);
+      }
     }
   };
 
   const handleSaveTimeModal = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!timeModalTenant) return;
-    setTimeModalSubmitting(true);
-    const updated = adminUpdateTenantAccessTime(timeModalTenant.id, {
-      subscriptionExpiry: timeModalIsPermanent ? undefined : (timeModalExpiry || undefined),
-      isPermanent: timeModalIsPermanent,
-      allowedHoursStart: timeModalHoursStart || undefined,
-      allowedHoursEnd: timeModalHoursEnd || undefined,
-      tempSuspendedUntil: timeModalSuspendedUntil || undefined,
-      subscriptionStatus: timeModalStatus,
-      isActive: timeModalStatus !== 'inactive'
-    });
-    setTimeModalSubmitting(false);
-    if (updated) {
-      loadTenants();
-      setShowTimeModal(false);
-      setSuccessMsg(`✓ Updated access validity and time controls for "${updated.companyName}" successfully!`);
-      setTimeout(() => setSuccessMsg(''), 4000);
+    setModalError('');
+    if (!timeModalIsPermanent && !timeModalExpiry && timeModalStatus === 'active') {
+      setModalError('Please choose an expiry date or enable Lifetime Permanent Access.');
+      return;
+    }
+
+    if (timeModalTenant) {
+      setTimeModalSubmitting(true);
+      const updated = adminUpdateTenantAccessTime(timeModalTenant.id, {
+        subscriptionExpiry: timeModalIsPermanent ? '' : timeModalExpiry,
+        isPermanent: timeModalIsPermanent,
+        allowedHoursStart: timeModalHoursStart,
+        allowedHoursEnd: timeModalHoursEnd,
+        tempSuspendedUntil: timeModalSuspendedUntil,
+        subscriptionStatus: timeModalStatus,
+        isActive: timeModalStatus !== 'inactive'
+      });
+      setTimeModalSubmitting(false);
+      if (updated) {
+        loadTenants();
+        loadAccessLogsData();
+        onRefreshStats();
+        setShowTimeModal(false);
+        showFeedbackSuccess(`✓ Updated access validity and time controls for "${updated.companyName}" successfully!`, 4000);
+      }
+      return;
+    }
+
+    if (timeModalCustomer) {
+      setTimeModalSubmitting(true);
+      const updated = adminUpdateCustomerAccessTime(timeModalCustomer.id, {
+        accessExpiresAt: timeModalIsPermanent ? undefined : (timeModalExpiry || undefined),
+        isPermanent: timeModalIsPermanent,
+        isBlocked: timeModalStatus === 'inactive'
+      });
+      setTimeModalSubmitting(false);
+      if (updated) {
+        loadCustomersData();
+        loadAccessLogsData();
+        onRefreshStats();
+        setShowTimeModal(false);
+        showFeedbackSuccess(`✓ Updated portal access duration for "${updated.name}" successfully!`, 4000);
+      }
     }
   };
 
   const handleToggleRequireApproval = (val: boolean) => {
     setRequireApproval(val);
     setRequireAdminApprovalSetting(val);
-    setSuccessMsg(
+    showFeedbackSuccess(
       val
         ? '🔒 Super Admin Approval is now REQUIRED for all new permanent registrations.'
         : '⚡ Instant Auto-Approval is now enabled for all new registrations.'
     );
-    setTimeout(() => setSuccessMsg(''), 4000);
   };
 
   const handleApproveTenantQuick = (tenant: UserTenant) => {
@@ -314,25 +538,43 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     loadTenants();
     loadAccessLogsData();
     onRefreshStats();
-    setSuccessMsg(`✓ Approved registration for "${tenant.companyName}" (${tenant.email})! Workspace is now unlocked.`);
-    setTimeout(() => setSuccessMsg(''), 4000);
+    showFeedbackSuccess(`✓ Approved registration for "${tenant.companyName}" (${tenant.email})! Workspace is now unlocked.`);
+  };
+
+  const handleToggleTenantApprovalQuick = (tenant: UserTenant) => {
+    if (tenant.id === currentUser.id) return;
+    adminToggleTenantApproval(tenant.id);
+    loadTenants();
+    loadAccessLogsData();
+    onRefreshStats();
+    showFeedbackSuccess(
+      tenant.isApproved === false
+        ? `✓ Approved "${tenant.companyName}" (${tenant.email})!`
+        : `⏳ Moved "${tenant.companyName}" back to Pending Approval.`,
+      3500
+    );
   };
 
   const handleRejectTenantQuick = (tenant: UserTenant) => {
-    const action = window.confirm(
-      `Reject Registration Request?\n\nCompany: ${tenant.companyName}\nEmail: ${tenant.email}\n\nClick OK to Reject & Remove this registration request, or Cancel to keep pending.`
-    );
-    if (action) {
-      adminDeleteTenant(tenant.id);
-      loadTenants();
-      loadAccessLogsData();
-      onRefreshStats();
-      setSuccessMsg(`🚫 Registration request for "${tenant.companyName}" (${tenant.email}) has been rejected and removed.`);
-      setTimeout(() => setSuccessMsg(''), 4000);
-    }
+    if (tenant.id === currentUser.id) return;
+    setConfirmDialog({
+      title: 'Delete / Reject Registered Business?',
+      message: `Are you sure you want to remove "${tenant.companyName}" (${tenant.email}) and delete all of its workspace data?`,
+      confirmLabel: 'Yes, Reject & Delete',
+      onConfirm: () => {
+        adminDeleteTenant(tenant.id);
+        loadTenants();
+        loadCustomersData();
+        loadAccessLogsData();
+        onRefreshStats();
+        setConfirmDialog(null);
+        showFeedbackSuccess(`🚫 Registration for "${tenant.companyName}" (${tenant.email}) has been rejected and removed.`);
+      }
+    });
   };
 
   const handleDenyAndBlockTenant = (tenant: UserTenant) => {
+    if (tenant.id === currentUser.id) return;
     const updated: UserTenant = {
       ...tenant,
       isApproved: false,
@@ -342,24 +584,34 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     loadTenants();
     loadAccessLogsData();
     onRefreshStats();
-    setSuccessMsg(`🚫 Access denied and blocked for "${tenant.companyName}" (${tenant.email}).`);
-    setTimeout(() => setSuccessMsg(''), 4000);
+    showFeedbackSuccess(`🚫 Access denied and blocked for "${tenant.companyName}" (${tenant.email}).`);
   };
 
   const handleQuickResetPassword = (tenant: UserTenant) => {
-    const newPass = window.prompt(
-      `🔑 Reset Password for:\nCompany: ${tenant.companyName}\nEmail: ${tenant.email}\n\nCurrent Password: ${tenant.passwordSha || 'N/A'}\n\nEnter new password:`,
-      tenant.passwordSha || 'pass123'
-    );
-    if (newPass && newPass.trim()) {
-      adminResetTenantPassword(tenant.id, newPass.trim());
-      loadTenants();
-      setSuccessMsg(`✓ Password updated successfully for "${tenant.email}"! New password: ${newPass.trim()}`);
-      setTimeout(() => setSuccessMsg(''), 5000);
+    setModalError('');
+    setResetPwdTenant(tenant);
+    setResetPwdValue(tenant.passwordSha || '');
+  };
+
+  const handleConfirmQuickResetPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPwdTenant) return;
+    const cleanPass = resetPwdValue.trim();
+    if (!cleanPass) {
+      setModalError('Please enter a non-empty password.');
+      return;
     }
+    adminResetTenantPassword(resetPwdTenant.id, cleanPass);
+    loadTenants();
+    loadAccessLogsData();
+    showFeedbackSuccess(`✓ Password updated successfully for "${resetPwdTenant.email}"! New password: ${cleanPass}`, 5000);
+    setResetPwdTenant(null);
+    setResetPwdValue('');
+    setModalError('');
   };
 
   const handleToggleRoleQuick = (tenant: UserTenant) => {
+    if (tenant.id === currentUser.id) return;
     const nextRole = tenant.role === 'admin' ? 'user' : 'admin';
     const updated: UserTenant = {
       ...tenant,
@@ -367,48 +619,35 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     };
     adminUpdateTenant(updated);
     loadTenants();
-    setSuccessMsg(`✓ Role updated for "${tenant.email}" to: ${nextRole.toUpperCase()}`);
-    setTimeout(() => setSuccessMsg(''), 3000);
+    loadAccessLogsData();
+    showFeedbackSuccess(`✓ Role updated for "${tenant.email}" to: ${nextRole.toUpperCase()}`, 3000);
   };
 
   const handleRejectCustomerQuick = (customerId: string) => {
     const cust = customers.find(c => c.id === customerId);
     if (!cust) return;
-    const action = window.confirm(`Reject customer registration for "${cust.name}" (${cust.email})?`);
-    if (action) {
-      const updated = customers.filter(c => c.id !== customerId);
-      localStorage.setItem('biz_suite_customers', JSON.stringify(updated));
-      loadCustomersData();
-      onRefreshStats();
-      setSuccessMsg(`🚫 Customer registration for "${cust.name}" has been rejected.`);
-      setTimeout(() => setSuccessMsg(''), 3500);
-    }
+    setConfirmDialog({
+      title: 'Delete / Reject Customer Account?',
+      message: `Remove customer "${cust.name}" (${cust.email || cust.phone}) from the portal registry?`,
+      confirmLabel: 'Yes, Remove Customer',
+      onConfirm: () => {
+        adminDeleteCustomerGlobal(customerId);
+        loadCustomersData();
+        loadAccessLogsData();
+        onRefreshStats();
+        setConfirmDialog(null);
+        showFeedbackSuccess(`🚫 Customer account for "${cust.name}" has been removed.`, 3500);
+      }
+    });
   };
 
   const handleApproveAllPending = () => {
-    const all = getTenants();
-    let count = 0;
-    all.forEach(t => {
-      if (t.isApproved === false) {
-        t.isApproved = true;
-        t.isActive = true;
-        adminUpdateTenant(t);
-        count++;
-      }
-    });
-    const allCust = getCustomersGlobal();
-    allCust.forEach(c => {
-      if (c.isApproved === false) {
-        c.isApproved = true;
-        count++;
-      }
-    });
-    localStorage.setItem('biz_suite_customers', JSON.stringify(allCust));
+    const count = adminApproveAllPending();
     loadTenants();
     loadCustomersData();
+    loadAccessLogsData();
     onRefreshStats();
-    setSuccessMsg(`✓ Approved all ${count} pending registration(s)!`);
-    setTimeout(() => setSuccessMsg(''), 4000);
+    showFeedbackSuccess(`✓ Approved all ${count} pending registration(s)!`);
   };
 
   const handleGrantGuestPermanent = (tenant: UserTenant) => {
@@ -417,16 +656,14 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       loadTenants();
       loadAccessLogsData();
       onRefreshStats();
-      setSuccessMsg(`🎉 Granted permanent access to "${tenant.companyName}" (${tenant.email})! All invoices and sandbox data converted to permanent storage.`);
-      setTimeout(() => setSuccessMsg(''), 5000);
+      showFeedbackSuccess(`🎉 Granted permanent access to "${tenant.companyName}" (${tenant.email})! All invoices and sandbox data converted to permanent storage.`, 5000);
     }
   };
 
   const handleDismissGuestUpgrade = (tenant: UserTenant) => {
     dismissGuestUpgradeRequest(tenant.id);
     loadTenants();
-    setSuccessMsg(`Dismissed upgrade request for "${tenant.companyName}".`);
-    setTimeout(() => setSuccessMsg(''), 3500);
+    showFeedbackSuccess(`Dismissed upgrade request for "${tenant.companyName}".`, 3500);
   };
 
   const handleCopySignupLink = async () => {
@@ -434,11 +671,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     const success = await copyTextToClipboard(signupUrl);
     if (success) {
       setCopiedSignup(true);
-      setSuccessMsg("✓ Registration signup link copied to clipboard!");
-      setTimeout(() => {
-        setCopiedSignup(false);
-        setSuccessMsg('');
-      }, 2500);
+      showFeedbackSuccess("✓ Registration signup link copied to clipboard!", 2500);
+      setTimeout(() => setCopiedSignup(false), 2500);
+    } else {
+      showFeedbackError("Could not copy automatically. Please copy the link manually.");
     }
   };
 
@@ -447,11 +683,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     const success = await copyTextToClipboard(visitUrl);
     if (success) {
       setCopiedVisit(true);
-      setSuccessMsg("✓ 24-Hour Guest Trial link copied to clipboard!");
-      setTimeout(() => {
-        setCopiedVisit(false);
-        setSuccessMsg('');
-      }, 2500);
+      showFeedbackSuccess("✓ 24-Hour Guest Trial link copied to clipboard!", 2500);
+      setTimeout(() => setCopiedVisit(false), 2500);
+    } else {
+      showFeedbackError("Could not copy automatically. Please copy the link manually.");
     }
   };
 
@@ -467,6 +702,16 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     }
   });
 
+  const adminInboxEmails = Array.from(new Set([
+    'irfanksaeed@gmail.com',
+    (currentUser.email || '').trim().toLowerCase()
+  ].filter(Boolean)));
+
+  const isAdminInboxEmail = (email?: string) => {
+    if (!email) return false;
+    return adminInboxEmails.includes(email.trim().toLowerCase());
+  };
+
   useEffect(() => {
     try {
       const saved = localStorage.getItem('biz_suite_acknowledged_customer_ids');
@@ -479,22 +724,48 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       // ignore
     }
 
-    loadTenants();
-    loadAccessLogsData();
-    loadCustomersData();
-    loadCustomInvitesData();
-
-    // Fetch live session instances immediately and bind a periodic pinger to fetch local storage updates (auto-synced with cloud server in App.tsx)
-    setActiveSessions(getActiveSessions());
-    const sessPinger = setInterval(() => {
+    const syncLocalViews = () => {
       setActiveSessions(getActiveSessions());
       setAccessLogs(getAccessLogs());
       setCustomers(getCustomersGlobal());
       setTenants(getTenants());
       setCustomInvites(getCustomInvites());
-    }, 4000);
-    return () => clearInterval(sessPinger);
+      setSupportChats(getSupportChats());
+    };
+
+    syncLocalViews();
+    loadAccessLogsData();
+
+    const handleDbUpdate = () => syncLocalViews();
+    window.addEventListener('db-update', handleDbUpdate);
+
+    const sessPinger = setInterval(syncLocalViews, 4000);
+    return () => {
+      clearInterval(sessPinger);
+      window.removeEventListener('db-update', handleDbUpdate);
+    };
   }, []);
+
+  // Lock background page scroll when any Admin modal is open
+  const anyAdminModalOpen = showCreateModal || showEditModal || showTimeModal || !!resetPwdTenant || !!confirmDialog;
+  useEffect(() => {
+    if (!anyAdminModalOpen) return;
+    return lockBackgroundScroll();
+  }, [anyAdminModalOpen]);
+
+  // Auto-mark selected chat thread as read & scroll to newest message
+  useEffect(() => {
+    if (activeTab !== 'chats' || !selectedChatUserEmail) return;
+    const selLower = selectedChatUserEmail.trim().toLowerCase();
+    const hasUnreadInThread = supportChats.some(
+      m => m.senderEmail.trim().toLowerCase() === selLower && isAdminInboxEmail(m.receiverEmail) && !m.isRead
+    );
+    if (hasUnreadInThread) {
+      adminInboxEmails.forEach(adminMail => markChatAsRead(selectedChatUserEmail, adminMail));
+      setSupportChats(getSupportChats());
+    }
+    chatFeedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [activeTab, selectedChatUserEmail, supportChats.length]);
 
   const loadCustomersData = () => {
     setCustomers(getCustomersGlobal());
@@ -503,7 +774,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
   const loadAccessLogsData = async () => {
     setIsRefreshingLogs(true);
     try {
-      await pullServerSync();
+      await pullServerSync(true);
     } catch (e) {
       console.warn("Background cloud database synchronization is currently offline.", e);
     } finally {
@@ -518,81 +789,108 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     
     // Push and Pull real cloud/server-side state instantly
     await pushServerSync();
-    await pullServerSync();
+    await pullServerSync(true);
     
     // Pull fresh data from synced localStorage
     loadTenants();
-    loadAccessLogsData();
+    await loadAccessLogsData();
     loadCustomersData();
+    loadCustomInvitesData();
+    setSupportChats(getSupportChats());
+    setActiveSessions(getActiveSessions());
     onRefreshStats();
 
     setTimeout(() => {
       setIsRefreshing(false);
       const afterRecords = getCustomersGlobal();
       
-      // Compute if there's any truly new registrations
       const newDiscovered = afterRecords.filter(af => !beforeRecords.some(bf => bf.id === af.id));
       if (newDiscovered.length > 0) {
-        setSuccessMsg(`🚀 Access gate refreshed! Found ${newDiscovered.length} new customer registration(s)!`);
+        showFeedbackSuccess(`🚀 Access gate refreshed! Found ${newDiscovered.length} new customer registration(s)!`, 4500);
       } else {
-        setSuccessMsg('⚡ System database synced & refreshed successfully!');
+        showFeedbackSuccess('⚡ System database synced & refreshed successfully!', 4500);
       }
-      setTimeout(() => setSuccessMsg(''), 4500);
-    }, 750);
+    }, 500);
   };
 
   const handleAcknowledgeCustomer = (customerId: string) => {
+    if (acknowledgedIds.includes(customerId)) return;
     const updated = [...acknowledgedIds, customerId];
     setAcknowledgedIds(updated);
-    localStorage.setItem('biz_suite_acknowledged_customer_ids', JSON.stringify(updated));
+    try {
+      localStorage.setItem('biz_suite_acknowledged_customer_ids', JSON.stringify(updated));
+    } catch {}
   };
 
   const handleAcknowledgeAll = () => {
     const allIds = customers.map(c => c.id);
     setAcknowledgedIds(allIds);
-    localStorage.setItem('biz_suite_acknowledged_customer_ids', JSON.stringify(allIds));
-    setSuccessMsg('Cleared all active gate access registration alerts.');
-    setTimeout(() => setSuccessMsg(''), 3000);
+    try {
+      localStorage.setItem('biz_suite_acknowledged_customer_ids', JSON.stringify(allIds));
+    } catch {}
+    showFeedbackSuccess('Cleared all active gate access registration alerts.', 3000);
   };
 
   const handleClearAccessLogs = () => {
     clearAccessLogs();
     loadAccessLogsData();
-    setSuccessMsg('Access logs history has been successfully cleared.');
-    setTimeout(() => setSuccessMsg(''), 3000);
+    showFeedbackSuccess('Access logs history has been successfully cleared.', 3000);
   };
 
   const handleToggleCustomerBlockGlobal = (customerId: string) => {
-    adminToggleCustomerBlockGlobal(customerId);
+    const exists = getCustomersGlobal().find(c => c.id === customerId);
+    if (!exists) {
+      showFeedbackError('Customer record no longer exists.');
+      return;
+    }
+    const nowBlocked = adminToggleCustomerBlockGlobal(customerId);
     loadCustomersData();
     loadAccessLogsData();
     onRefreshStats();
-    setSuccessMsg('Customer gate entry access status configured successfully!');
-    setTimeout(() => setSuccessMsg(''), 3500);
+    showFeedbackSuccess(
+      nowBlocked
+        ? `🚫 Blocked customer "${exists.name}" portal access immediately!`
+        : `✓ Unblocked customer "${exists.name}" — portal access restored!`,
+      3500
+    );
   };
 
   const handleToggleCustomerApprovalGlobal = (customerId: string) => {
     adminToggleCustomerApprovalGlobal(customerId);
     loadCustomersData();
+    loadAccessLogsData();
     onRefreshStats();
-    setSuccessMsg('Customer approval status updated successfully!');
-    setTimeout(() => setSuccessMsg(''), 3500);
+    showFeedbackSuccess('Customer approval status updated successfully!', 3500);
   };
 
   const handleToggleTenantBlockGlobal = (tenantId: string) => {
+    if (tenantId === currentUser.id) return;
     const matched = getTenants().find(t => t.id === tenantId);
-    if (matched) {
-      const updated: UserTenant = {
-        ...matched,
-        isActive: matched.isActive === false
-      };
-      adminUpdateTenant(updated);
-      loadTenants();
-      loadAccessLogsData();
-      onRefreshStats();
-      setSuccessMsg(`Merchant gateway status for ${matched.companyName} set to ${updated.isActive ? 'ACTIVE' : 'DEACTIVATED'}`);
-      setTimeout(() => setSuccessMsg(''), 3500);
+    if (!matched) {
+      showFeedbackError('Business tenant record no longer exists.');
+      return;
     }
+    const isSuspendedNow = !!(
+      matched.tempSuspendedUntil &&
+      (matched.tempSuspendedUntil.includes('T')
+        ? new Date(matched.tempSuspendedUntil).getTime()
+        : new Date(matched.tempSuspendedUntil + 'T23:59:59').getTime()) > Date.now()
+    );
+    const shouldUnblock = matched.isActive === false || isSuspendedNow;
+    const updated: UserTenant = {
+      ...matched,
+      isActive: shouldUnblock,
+      tempSuspendedUntil: shouldUnblock ? undefined : matched.tempSuspendedUntil,
+      subscriptionStatus: shouldUnblock && matched.subscriptionStatus === 'inactive' ? 'active' : matched.subscriptionStatus,
+    };
+    adminUpdateTenant(updated);
+    loadTenants();
+    loadAccessLogsData();
+    onRefreshStats();
+    showFeedbackSuccess(
+      `Merchant gateway status for "${matched.companyName}" set to ${updated.isActive ? 'ACTIVE / UNBLOCKED' : 'BLOCKED / DEACTIVATED'}`,
+      3500
+    );
   };
 
   const loadTenants = () => {
@@ -600,11 +898,17 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     setTenants(all);
   };
 
+  const handleOpenCreate = () => {
+    setModalError('');
+    setShowCreateModal(true);
+  };
+
   const handleOpenEdit = (t: UserTenant) => {
+    setModalError('');
     setEditingTenant(t);
     setEditIsActive(t.isActive !== false);
     setEditSubStatus(t.subscriptionStatus || 'active');
-    setEditExpiry(t.subscriptionExpiry || '');
+    setEditExpiry(t.subscriptionExpiry ? t.subscriptionExpiry.split('T')[0] : '');
     setEditRole(t.role || 'user');
     setEditCompanyName(t.companyName || '');
     setEditEmail(t.email || '');
@@ -624,7 +928,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     setEditBannedModules(t.bannedModules || []);
     setEditAllowedHoursStart(t.allowedHoursStart || '');
     setEditAllowedHoursEnd(t.allowedHoursEnd || '');
-    setEditTempSuspendedUntil(t.tempSuspendedUntil || '');
+    setEditTempSuspendedUntil(t.tempSuspendedUntil ? t.tempSuspendedUntil.split('T')[0] : '');
 
     // Reset deletion flags
     setShowDeleteDangerZone(false);
@@ -636,69 +940,100 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTenant) return;
+    setModalError('');
+
+    const cleanEmail = editEmail.trim().toLowerCase();
+    const cleanCompany = editCompanyName.trim();
+    if (!cleanEmail || !cleanCompany) {
+      setModalError('Company name and login email are required.');
+      return;
+    }
+
+    const parsedTax = editTaxRate === '' ? 0 : Number(editTaxRate);
+    const safeTaxRate = Number.isFinite(parsedTax) ? Math.max(0, parsedTax) : 0;
+    const cleanExpiry = editExpiry.trim() || undefined;
+    const clearingGuestExpiry = editingTenant.isGuestPass && !cleanExpiry && editSubStatus === 'active';
 
     const updated: UserTenant = {
       ...editingTenant,
-      email: editEmail,
-      companyName: editCompanyName,
-      passwordSha: editPasswordSha,
-      isActive: editIsActive,
+      email: cleanEmail,
+      companyName: cleanCompany,
+      passwordSha: editPasswordSha.trim() ? editPasswordSha.trim() : editingTenant.passwordSha,
+      isActive: editingTenant.id === currentUser.id ? true : editIsActive,
       subscriptionStatus: editSubStatus,
-      subscriptionExpiry: editExpiry,
-      role: editRole,
-      phone: editPhone,
-      address: editAddress,
-      taxNumber: editTaxNumber,
-      taxRate: Number(editTaxRate),
+      subscriptionExpiry: cleanExpiry,
+      isGuestPass: clearingGuestExpiry ? false : editingTenant.isGuestPass,
+      guestExpiresAt: clearingGuestExpiry
+        ? undefined
+        : (editingTenant.isGuestPass && cleanExpiry
+            ? new Date(`${cleanExpiry}T23:59:59`).toISOString()
+            : editingTenant.guestExpiresAt),
+      role: editingTenant.id === currentUser.id ? editingTenant.role : editRole,
+      phone: editPhone.trim(),
+      address: editAddress.trim(),
+      taxNumber: editTaxNumber.trim(),
+      taxRate: safeTaxRate,
       currency: editCurrency,
       language: editLanguage,
-      invoicePrefix: editInvoicePrefix,
+      invoicePrefix: editInvoicePrefix.trim() || 'INV-',
       invoiceNotes: editInvoiceNotes,
       
       // Advanced capabilities serialised state
       subscriptionPlan: editSubscriptionPlan,
       paymentStatus: editPaymentStatus,
       bannedModules: editBannedModules,
-      allowedHoursStart: editAllowedHoursStart,
-      allowedHoursEnd: editAllowedHoursEnd,
-      tempSuspendedUntil: editTempSuspendedUntil
+      allowedHoursStart: editAllowedHoursStart.trim() || undefined,
+      allowedHoursEnd: editAllowedHoursEnd.trim() || undefined,
+      tempSuspendedUntil: editTempSuspendedUntil.trim() || undefined
     };
 
-    adminUpdateTenant(updated);
+    const ok = adminUpdateTenant(updated);
+    if (!ok) {
+      setModalError('This email address is already registered to another business account.');
+      return;
+    }
+
     loadTenants();
+    loadAccessLogsData();
     setShowEditModal(false);
     setEditingTenant(null);
-    setSuccessMsg(`Successfully updated credentials and settings for ${updated.companyName}`);
+    setModalError('');
+    showFeedbackSuccess(`Successfully updated credentials and settings for ${updated.companyName}`);
     onRefreshStats();
-
-    setTimeout(() => {
-      setSuccessMsg('');
-    }, 4000);
   };
 
   const handleCreateBusiness = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!createEmail || !createCompanyName || !createPassword) {
-      alert("Required: Email, Password, and Company Name");
+    setModalError('');
+    const cleanEmail = createEmail.trim().toLowerCase();
+    const cleanCompany = createCompanyName.trim();
+    const cleanPassword = createPassword.trim();
+
+    if (!cleanEmail || !cleanCompany || !cleanPassword) {
+      setModalError("Required: Company Name, Email Address, and Password.");
       return;
     }
+
+    const parsedTax = createTaxRate === '' ? 0 : Number(createTaxRate);
+    const safeTaxRate = Number.isFinite(parsedTax) ? Math.max(0, parsedTax) : 0;
 
     const uniqueId = 'tenant-' + Math.random().toString(36).substring(2, 9);
     const newTenant: UserTenant = {
       id: uniqueId,
-      email: createEmail,
-      passwordSha: createPassword,
-      companyName: createCompanyName,
+      email: cleanEmail,
+      passwordSha: cleanPassword,
+      companyName: cleanCompany,
       currency: createCurrency,
       language: createLanguage,
-      taxRate: Number(createTaxRate),
-      taxNumber: createTaxNumber,
-      phone: createPhone,
-      address: createAddress,
+      taxRate: safeTaxRate,
+      taxNumber: createTaxNumber.trim(),
+      phone: createPhone.trim(),
+      address: createAddress.trim(),
       invoicePrefix: 'INV-',
-      invoiceNotes: createNotes || 'Thank you for your business. Payment is due within 15 days.',
+      invoiceNotes: createNotes.trim() || 'Thank you for your business. Payment is due within 15 days.',
       role: createRole,
       isActive: true,
+      isApproved: true,
       subscriptionStatus: 'active',
       subscriptionExpiry: '2027-12-31',
       createdAt: new Date().toISOString().split('T')[0]
@@ -707,7 +1042,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     const success = adminCreateTenant(newTenant);
     if (success) {
       loadTenants();
+      loadAccessLogsData();
       setShowCreateModal(false);
+      setModalError('');
       
       // Reset variables
       setCreateEmail('');
@@ -717,50 +1054,92 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       setCreateAddress('');
       setCreateTaxNumber('');
       setCreateNotes('');
+      setCreateCurrency('SAR');
+      setCreateLanguage('en');
+      setCreateTaxRate(15);
+      setCreateRole('user');
 
-      setSuccessMsg(`Manually spawned new business account "${newTenant.companyName}" inside system.`);
-      setTimeout(() => setSuccessMsg(''), 5000);
+      onRefreshStats();
+      showFeedbackSuccess(`Manually spawned new business account "${newTenant.companyName}" inside system.`, 5000);
     } else {
-      alert("Email addresses must be globally unique. This email is already registered.");
+      setModalError("Email addresses must be globally unique. This email is already registered.");
     }
   };
 
   const toggleActivationQuick = (t: UserTenant) => {
+    if (t.id === currentUser.id) return;
+    const latest = getTenants().find(x => x.id === t.id) || t;
+    const isSuspendedNow = !!(
+      latest.tempSuspendedUntil &&
+      (latest.tempSuspendedUntil.includes('T')
+        ? new Date(latest.tempSuspendedUntil).getTime()
+        : new Date(latest.tempSuspendedUntil + 'T23:59:59').getTime()) > Date.now()
+    );
+    const shouldUnblock = latest.isActive === false || isSuspendedNow;
     const updated: UserTenant = {
-      ...t,
-      isActive: t.isActive === false
+      ...latest,
+      isActive: shouldUnblock,
+      tempSuspendedUntil: shouldUnblock ? undefined : latest.tempSuspendedUntil,
+      subscriptionStatus: shouldUnblock && latest.subscriptionStatus === 'inactive' ? 'active' : latest.subscriptionStatus,
     };
     adminUpdateTenant(updated);
     loadTenants();
-    setSuccessMsg(`Account for ${t.companyName} has been ${updated.isActive ? 'ACTIVATED' : 'DEACTIVATED'}`);
+    loadAccessLogsData();
+    showFeedbackSuccess(`Account for "${latest.companyName}" has been ${updated.isActive ? 'UNBLOCKED / ACTIVATED' : 'BLOCKED / DEACTIVATED'}`, 4500);
     onRefreshStats();
-    setTimeout(() => setSuccessMsg(''), 4500);
   };
 
   const handleDeleteTenantQuick = (t: UserTenant) => {
-    if (window.confirm(`⚠️ EXTREME ACTION: Are you sure you want to completely PURGE and delete "${t.companyName}" (ID: ${t.id})? All invoices, inventory, and databases under this namespace will be permanently lost!`)) {
-      adminDeleteTenant(t.id);
-      loadTenants();
-      setSuccessMsg(`Fully purged and deleted brand workspace for "${t.companyName}".`);
-      onRefreshStats();
-      setTimeout(() => setSuccessMsg(''), 4550);
-    }
+    if (t.id === currentUser.id) return;
+    setConfirmDialog({
+      title: 'Delete Business Workspace?',
+      message: `Are you sure you want to completely purge and delete "${t.companyName}" (${t.email})? All invoices, inventory, and data under this account will be permanently removed.`,
+      confirmLabel: 'Delete Permanently',
+      onConfirm: () => {
+        adminDeleteTenant(t.id);
+        loadTenants();
+        loadCustomersData();
+        loadAccessLogsData();
+        setConfirmDialog(null);
+        showFeedbackSuccess(`Fully purged and deleted brand workspace for "${t.companyName}".`, 4550);
+        onRefreshStats();
+      }
+    });
   };
 
   const executePurgeDelete = (tenantId: string) => {
+    if (tenantId === currentUser.id) {
+      setModalError("You cannot delete your currently active administrator session.");
+      return;
+    }
     if (deleteConfirmTyped !== 'CONFIRM DELETE') {
-      alert("Verification mismatch! Please enter 'CONFIRM DELETE' to wipe data.");
+      setModalError("Verification mismatch! Please type 'CONFIRM DELETE' exactly to wipe data.");
       return;
     }
 
     adminDeleteTenant(tenantId);
     loadTenants();
+    loadCustomersData();
+    loadAccessLogsData();
     setShowEditModal(false);
     setEditingTenant(null);
-    setSuccessMsg("Absolute authority active: Business account and all isolated files deleted.");
+    setModalError('');
+    showFeedbackSuccess("Absolute authority active: Business account and all isolated files deleted.", 4500);
     onRefreshStats();
-    setTimeout(() => setSuccessMsg(''), 4500);
   };
+
+  const liveSessionByUserId = new Map<string, any>();
+  activeSessions.forEach((sess) => {
+    if (!sess || !sess.userId) return;
+    const prev = liveSessionByUserId.get(sess.userId);
+    const sessTs = Date.parse(sess.lastActiveTime || sess.updatedAt || '') || 0;
+    const prevTs = prev ? Date.parse(prev.lastActiveTime || prev.updatedAt || '') || 0 : 0;
+    if (!prev || sessTs >= prevTs) {
+      liveSessionByUserId.set(sess.userId, sess);
+    }
+  });
+  const liveOtherSessions = Array.from(liveSessionByUserId.values()).filter((s) => s.userId !== currentUser.id);
+  const liveTenantsOnlineCount = tenants.filter((t) => liveSessionByUserId.has(t.id)).length;
 
   // Calculations for stats counts
   const totalCount = tenants.length;
@@ -780,10 +1159,12 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       t.id.toLowerCase().includes(searchQuery.toLowerCase());
 
     const isDeactivated = t.isActive === false;
-    const isExpired = t.subscriptionStatus === 'expired';
-    const isActiveUser = !isDeactivated && (t.subscriptionStatus === 'active' || !t.subscriptionStatus);
+    const isExpired = isTenantAccessExpired(t);
+    const isActiveUser = !isDeactivated && !isExpired && t.subscriptionStatus !== 'inactive';
+    const isOnlineNow = liveSessionByUserId.has(t.id);
 
     if (statusFilter === 'all') return matchesSearch;
+    if (statusFilter === 'online') return matchesSearch && isOnlineNow;
     if (statusFilter === 'active') return matchesSearch && isActiveUser;
     if (statusFilter === 'deactivated') return matchesSearch && isDeactivated;
     if (statusFilter === 'expired') return matchesSearch && isExpired;
@@ -792,27 +1173,173 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
   const unacknowledgedCustomers = customers.filter(c => !acknowledgedIds.includes(c.id));
 
-  // Unified merge of Tenants and Customers
+  const formatAccessDurationInfo = (params: {
+    role?: string;
+    isGuestPass?: boolean;
+    guestExpiresAt?: string;
+    subscriptionExpiry?: string;
+    subscriptionStatus?: string;
+    allowedHoursStart?: string;
+    allowedHoursEnd?: string;
+    tempSuspendedUntil?: string;
+    accessExpiresAt?: string;
+  }) => {
+    const now = Date.now();
+
+    if (params.role === 'admin') {
+      return {
+        label: '👑 Permanent (Admin)',
+        subtext: 'Unlimited Super Admin',
+        tone: 'permanent' as const,
+        isExpired: false,
+        isLimited: false,
+      };
+    }
+
+    const rawExpiry = params.isGuestPass
+      ? (params.guestExpiresAt || params.subscriptionExpiry)
+      : (params.subscriptionExpiry || params.accessExpiresAt);
+
+    if (params.tempSuspendedUntil) {
+      const suspEndMs = params.tempSuspendedUntil.includes('T')
+        ? new Date(params.tempSuspendedUntil).getTime()
+        : new Date(params.tempSuspendedUntil + 'T23:59:59').getTime();
+      if (!Number.isNaN(suspEndMs) && suspEndMs > now) {
+        return {
+          label: '⏸️ Temp Suspended',
+          subtext: `Until ${params.tempSuspendedUntil.split('T')[0]}`,
+          tone: 'expired' as const,
+          isExpired: true,
+          isLimited: true,
+        };
+      }
+    }
+
+    if (params.subscriptionStatus === 'inactive') {
+      return {
+        label: '⚪ Inactive / Unpaid',
+        subtext: rawExpiry ? `Expiry: ${rawExpiry.split('T')[0]}` : 'Paused by Admin',
+        tone: 'warning' as const,
+        isExpired: false,
+        isLimited: true,
+      };
+    }
+
+    if (params.subscriptionStatus === 'expired' && !rawExpiry) {
+      return {
+        label: '❌ Expired',
+        subtext: 'License marked expired',
+        tone: 'expired' as const,
+        isExpired: true,
+        isLimited: true,
+      };
+    }
+
+    if (!rawExpiry) {
+      return {
+        label: '♾️ Permanent / Lifetime',
+        subtext: params.allowedHoursStart && params.allowedHoursEnd
+          ? `Hours: ${params.allowedHoursStart}-${params.allowedHoursEnd}`
+          : 'No Expiry (ہمیشہ کے لیے)',
+        tone: 'permanent' as const,
+        isExpired: false,
+        isLimited: false,
+      };
+    }
+
+    const expMs = rawExpiry.includes('T')
+      ? new Date(rawExpiry).getTime()
+      : new Date(rawExpiry + 'T23:59:59').getTime();
+
+    if (Number.isNaN(expMs)) {
+      return {
+        label: `📅 Until ${rawExpiry}`,
+        subtext: 'Custom expiry',
+        tone: 'active' as const,
+        isExpired: false,
+        isLimited: true,
+      };
+    }
+
+    const diffMs = expMs - now;
+    const expiryDateLabel = rawExpiry.split('T')[0];
+
+    if (diffMs <= 0 || params.subscriptionStatus === 'expired') {
+      const agoDays = Math.floor(Math.abs(diffMs) / (1000 * 60 * 60 * 24));
+      const agoHours = Math.floor(Math.abs(diffMs) / (1000 * 60 * 60));
+      return {
+        label: agoDays >= 1 ? `❌ Expired (${agoDays}d ago)` : `❌ Expired (${Math.max(1, agoHours)}h ago)`,
+        subtext: `Ended: ${expiryDateLabel}`,
+        tone: 'expired' as const,
+        isExpired: true,
+        isLimited: true,
+      };
+    }
+
+    const totalHours = Math.floor(diffMs / (1000 * 60 * 60));
+    const totalMins = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
+    const totalDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+
+    if (totalHours < 48) {
+      return {
+        label: `⏱️ ${totalHours}h ${totalMins}m left`,
+        subtext: `${params.isGuestPass ? '24h Trial • ' : ''}Ends ${expiryDateLabel}`,
+        tone: 'warning' as const,
+        isExpired: false,
+        isLimited: true,
+      };
+    }
+
+    return {
+      label: `📅 ${totalDays} Days left`,
+      subtext: `Valid until ${expiryDateLabel}${params.allowedHoursStart && params.allowedHoursEnd ? ` • ${params.allowedHoursStart}-${params.allowedHoursEnd}` : ''}`,
+      tone: totalDays <= 7 ? ('warning' as const) : ('active' as const),
+      isExpired: false,
+      isLimited: true,
+    };
+  };
+
+  // Unified merge of ALL registered Tenants and Customers into ONE master list
   const unifiedList = [
-    ...tenants.map(t => ({
-      rawId: t.id,
-      name: t.companyName,
-      email: t.email,
-      phone: t.phone || '',
-      type: 'merchant' as const,
-      status: t.isActive !== false ? 'active' : 'blocked',
-      createdAt: t.createdAt || 'Demo Seeding',
-      role: t.role || 'user',
-      storeContext: 'Platform Business',
-      isApproved: t.isApproved !== false,
-      lastLoginTime: t.lastLoginTime || ''
-    })),
+    ...tenants.map(t => {
+      const durationInfo = formatAccessDurationInfo({
+        role: t.role,
+        isGuestPass: t.isGuestPass,
+        guestExpiresAt: t.guestExpiresAt,
+        subscriptionExpiry: t.subscriptionExpiry,
+        subscriptionStatus: t.subscriptionStatus,
+        allowedHoursStart: t.allowedHoursStart,
+        allowedHoursEnd: t.allowedHoursEnd,
+        tempSuspendedUntil: t.tempSuspendedUntil,
+      });
+      return {
+        rawId: t.id,
+        name: t.companyName,
+        email: t.email,
+        phone: t.phone || '',
+        type: 'merchant' as const,
+        status: t.isActive !== false ? 'active' : 'blocked',
+        createdAt: t.createdAt || 'Demo Seeding',
+        role: t.role || 'user',
+        storeContext: t.isGuestPass ? '24h Trial Sandbox' : 'Business Workspace',
+        isApproved: t.isApproved !== false,
+        lastLoginTime: t.lastLoginTime || '',
+        isGuestPass: !!t.isGuestPass,
+        tempSuspendedUntil: t.tempSuspendedUntil,
+        isOnline: liveSessionByUserId.has(t.id),
+        liveSession: liveSessionByUserId.get(t.id),
+        durationInfo,
+      };
+    }),
     ...customers.map(c => {
       const linked = tenants.find(t => t.id === c.tenantId);
+      const durationInfo = formatAccessDurationInfo({
+        accessExpiresAt: c.accessExpiresAt,
+      });
       return {
         rawId: c.id,
         name: c.name,
-        email: c.email,
+        email: c.email || '',
         phone: c.phone || '',
         type: 'customer' as const,
         status: c.isBlocked ? 'blocked' : 'active',
@@ -820,17 +1347,45 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         storeContext: linked ? linked.companyName : 'Deleted/Unknown Store',
         role: 'customer',
         isApproved: c.isApproved !== false,
-        lastLoginTime: c.lastLoginTime || ''
+        lastLoginTime: c.lastLoginTime || '',
+        isGuestPass: false,
+        tempSuspendedUntil: undefined,
+        isOnline: liveSessionByUserId.has(c.id),
+        liveSession: liveSessionByUserId.get(c.id),
+        durationInfo,
       };
     })
-  ];
+  ].sort((a, b) => {
+    // Pending approvals appear first, then currently online active users, then newest registered
+    if (a.isApproved !== b.isApproved) return a.isApproved ? 1 : -1;
+    if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+    const dateA = a.createdAt ? Date.parse(a.createdAt) || 0 : 0;
+    const dateB = b.createdAt ? Date.parse(b.createdAt) || 0 : 0;
+    return dateB - dateA;
+  });
+
+  const liveDirectoryOnlineCount = unifiedList.filter(u => u.isOnline).length;
 
   const filteredUnified = unifiedList.filter(item => {
     const q = searchQuery.toLowerCase();
-    return item.name.toLowerCase().includes(q) ||
-           item.email.toLowerCase().includes(q) ||
-           item.phone.toLowerCase().includes(q) ||
-           item.rawId.toLowerCase().includes(q);
+    const matchesSearch =
+      !q ||
+      item.name.toLowerCase().includes(q) ||
+      item.email.toLowerCase().includes(q) ||
+      item.phone.toLowerCase().includes(q) ||
+      item.storeContext.toLowerCase().includes(q) ||
+      item.rawId.toLowerCase().includes(q);
+
+    if (!matchesSearch) return false;
+
+    if (unifiedFilter === 'online') return item.isOnline;
+    if (unifiedFilter === 'pending') return !item.isApproved;
+    if (unifiedFilter === 'approved') return item.isApproved;
+    if (unifiedFilter === 'expired') return item.durationInfo.isExpired || item.durationInfo.tone === 'warning';
+    if (unifiedFilter === 'blocked') return item.status === 'blocked';
+    if (unifiedFilter === 'merchants') return item.type === 'merchant';
+    if (unifiedFilter === 'customers') return item.type === 'customer';
+    return true;
   });
 
   return (
@@ -851,7 +1406,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             type="button"
             onClick={handleRefreshAll}
             disabled={isRefreshing}
-            className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-850 text-slate-200 font-extrabold text-[11px] uppercase tracking-wider rounded-lg border border-slate-800 hover:border-slate-700 flex items-center gap-1.5 transition cursor-pointer select-none disabled:opacity-50"
+            className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-slate-200 font-extrabold text-[11px] uppercase tracking-wider rounded-lg border border-slate-800 hover:border-slate-700 flex items-center gap-1.5 transition cursor-pointer select-none disabled:opacity-50"
             title="Refresh database state and capture any new customer registrations instantly."
           >
             <RefreshCw className={`w-3.5 h-3.5 text-sky-400 ${isRefreshing ? 'animate-spin' : ''}`} />
@@ -859,7 +1414,8 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </button>
           
           <button
-            onClick={() => setShowCreateModal(true)}
+            type="button"
+            onClick={handleOpenCreate}
             className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-[11px] uppercase tracking-wider rounded-lg shadow-lg shadow-indigo-500/10 flex items-center gap-1.5 transition cursor-pointer"
           >
             <PlusCircle className="w-4 h-4" />
@@ -872,10 +1428,35 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         </div>
       </div>
 
+      {errorMsg && (
+        <div className="p-3 bg-rose-950/50 border border-rose-500/40 rounded-xl text-xs text-rose-200 flex items-center justify-between gap-2 animate-fadeIn font-bold">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMsg('')}
+            className="p-1 hover:bg-rose-900/50 rounded-lg text-rose-300 hover:text-white cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {successMsg && (
-        <div className="p-3 bg-emerald-950/20 border border-emerald-500/25 rounded-xl text-xs text-emerald-300 flex items-center gap-2 animate-fadeIn font-bold">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-          <span>{successMsg}</span>
+        <div className="p-3 bg-emerald-950/20 border border-emerald-500/25 rounded-xl text-xs text-emerald-300 flex items-center justify-between gap-2 animate-fadeIn font-bold">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{successMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSuccessMsg('')}
+            className="p-1 hover:bg-emerald-900/40 rounded-lg text-emerald-300 hover:text-white cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -890,7 +1471,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               </span>
               <div>
                 <h4 className="text-sm font-extrabold text-amber-300 flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-450" />
+                  <AlertTriangle className="w-4 h-4 text-amber-400" />
                   New Customer Registrations Intercepted
                 </h4>
                 <p className="text-[11px] text-slate-400 mt-0.5">
@@ -901,7 +1482,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             
             <button
               onClick={handleAcknowledgeAll}
-              className="px-3 py-1.5 bg-amber-900/30 hover:bg-amber-900 text-amber-200 hover:text-white border border-amber-805 rounded-lg text-[10px] font-bold font-mono uppercase tracking-wide cursor-pointer transition select-none"
+              className="px-3 py-1.5 bg-amber-900/30 hover:bg-amber-900 text-amber-200 hover:text-white border border-amber-800 rounded-lg text-[10px] font-bold font-mono uppercase tracking-wide cursor-pointer transition select-none"
             >
               ✓ Mark All Seen
             </button>
@@ -920,7 +1501,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-amber-950/30 border border-amber-900/30 font-black flex items-center justify-center text-xs text-amber-405 font-mono">
+                      <div className="w-10 h-10 rounded-xl bg-amber-950/30 border border-amber-900/30 font-black flex items-center justify-center text-xs text-amber-400 font-mono">
                         {customer.name.substring(0, 2).toUpperCase()}
                       </div>
                       <div>
@@ -934,21 +1515,21 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
                     <button
                       onClick={() => handleAcknowledgeCustomer(customer.id)}
-                      className="p-1 hover:bg-slate-900 text-slate-500 hover:text-slate-350 rounded transition cursor-pointer"
+                      className="p-1 hover:bg-slate-900 text-slate-500 hover:text-slate-300 rounded transition cursor-pointer"
                       title="Dismiss alert"
                     >
                       <X className="w-4 h-4" />
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-300 font-mono bg-slate-900/40 p-2.5 rounded-lg border border-slate-850">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-300 font-mono bg-slate-900/40 p-2.5 rounded-lg border border-slate-800">
                     <div>
                       <span className="text-slate-500 block font-sans text-[8.5px] uppercase font-bold tracking-wider">Contact Detail</span>
                       <span className="text-slate-200 text-xs font-semibold select-all block break-all">{customer.email}</span>
                       {customer.phone && <span className="block text-slate-400 text-[10px] mt-0.5">{customer.phone}</span>}
                     </div>
                     <div>
-                      <span className="text-slate-550 block font-sans text-[8.5px] uppercase font-bold tracking-wider">Associated Store</span>
+                      <span className="text-slate-500 block font-sans text-[8.5px] uppercase font-bold tracking-wider">Associated Store</span>
                       <span className="text-indigo-400 font-bold text-xs block truncate">{storeBrand}</span>
                       <span className="text-slate-500 text-[9px]">Tenant: #{customer.tenantId}</span>
                     </div>
@@ -957,7 +1538,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   <div className="flex items-center justify-between border-t border-slate-900 pt-2.5 flex-wrap gap-2">
                     <div className="flex items-center gap-1.5">
                       <span className={`w-2 h-2 rounded-full ${isBlocked ? 'bg-rose-500' : 'bg-emerald-500 animate-pulse'}`} />
-                      <span className="text-[10px] text-slate-450 font-bold uppercase font-mono">
+                      <span className="text-[10px] text-slate-400 font-bold uppercase font-mono">
                         {isBlocked ? 'ACCESS: BLOCK' : 'ACCESS: ALLOWED'}
                       </span>
                     </div>
@@ -984,7 +1565,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
       {/* Bento Grid Analytics */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="relative overflow-hidden rounded-xl border border-slate-850 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
+        <div className="relative overflow-hidden rounded-xl border border-slate-800 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
           <div className="absolute top-0 right-0 p-4 opacity-5">
             <Users className="w-24 h-24 text-slate-400" />
           </div>
@@ -999,7 +1580,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </div>
         </div>
 
-        <div className="relative overflow-hidden rounded-xl border border-slate-850 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
+        <div className="relative overflow-hidden rounded-xl border border-slate-800 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
           <div className="absolute top-0 right-0 p-4 opacity-5">
             <CheckCircle2 className="w-24 h-24 text-slate-400" />
           </div>
@@ -1014,7 +1595,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </div>
         </div>
 
-        <div className="relative overflow-hidden rounded-xl border border-slate-850 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
+        <div className="relative overflow-hidden rounded-xl border border-slate-800 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
           <div className="absolute top-0 right-0 p-4 opacity-5">
             <XCircle className="w-24 h-24 text-slate-400" />
           </div>
@@ -1029,7 +1610,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </div>
         </div>
 
-        <div className="relative overflow-hidden rounded-xl border border-slate-850 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
+        <div className="relative overflow-hidden rounded-xl border border-slate-800 p-5 bg-gradient-to-br from-slate-900 to-slate-950">
           <div className="absolute top-0 right-0 p-4 opacity-5">
             <Shield className="w-24 h-24 text-slate-400" />
           </div>
@@ -1114,6 +1695,12 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         >
           <Activity className="w-4 h-4 text-emerald-400" />
           <span>Access Logs</span>
+          {liveOtherSessions.length > 0 && (
+            <span className="ml-1 px-1.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-black text-[9px] flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+              {liveOtherSessions.length} Live
+            </span>
+          )}
         </button>
 
         {/* Live Admin Support Desk */}
@@ -1122,12 +1709,20 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           onClick={() => {
             setActiveTab('chats');
             const chatsList = getSupportChats();
-            // Default select the first chat thread to make UX immediate
-            const incomingUnread = chatsList.find(c => c.receiverEmail === 'irfanksaeed@gmail.com' && !c.isRead);
+            setSupportChats(chatsList);
+            const incomingUnread = chatsList.find(c => isAdminInboxEmail(c.receiverEmail) && !isAdminInboxEmail(c.senderEmail) && !c.isRead);
             if (incomingUnread) {
               setSelectedChatUserEmail(incomingUnread.senderEmail);
-            } else if (chatsList.length > 0) {
-              setSelectedChatUserEmail(chatsList[0].senderEmail === 'irfanksaeed@gmail.com' ? chatsList[0].receiverEmail : chatsList[0].senderEmail);
+            } else if (!selectedChatUserEmail && chatsList.length > 0) {
+              const otherEmails = Array.from(
+                new Set(
+                  chatsList
+                    .flatMap(m => [m.senderEmail, m.receiverEmail])
+                    .map(e => (e || '').trim())
+                    .filter(e => e && !isAdminInboxEmail(e))
+                )
+              );
+              if (otherEmails[0]) setSelectedChatUserEmail(otherEmails[0]);
             }
           }}
           className={`py-2.5 px-3.5 sm:px-4 text-xs font-bold uppercase tracking-wider transition-all border-b-2 flex items-center gap-1.5 cursor-pointer whitespace-nowrap min-h-[42px] rounded-t-lg relative ${
@@ -1137,10 +1732,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           }`}
         >
           <MessageCircle className="w-4 h-4 text-pink-400" />
-          <span>Support Desk</span>
-          {getSupportChats().filter(chat => chat.receiverEmail === 'irfanksaeed@gmail.com' && !chat.isRead).length > 0 && (
+          <span>{adminSupportTxt.tabLabel}</span>
+          {supportChats.filter(chat => isAdminInboxEmail(chat.receiverEmail) && !isAdminInboxEmail(chat.senderEmail) && !chat.isRead).length > 0 && (
             <span className="ml-1.5 px-1.5 py-0.5 bg-rose-500 rounded-full font-black text-[9px] text-white animate-bounce">
-              {getSupportChats().filter(chat => chat.receiverEmail === 'irfanksaeed@gmail.com' && !chat.isRead).length}
+              {supportChats.filter(chat => isAdminInboxEmail(chat.receiverEmail) && !isAdminInboxEmail(chat.senderEmail) && !chat.isRead).length}
             </span>
           )}
         </button>
@@ -1164,9 +1759,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         /* Unified Central Users Directory & Commands */
         <div className="space-y-5 animate-fadeIn">
           {/* Active Admin Session Status Block */}
-          <div className="bg-gradient-to-br from-indigo-950/40 via-slate-905 to-indigo-950/40 border border-indigo-900/30 p-5 rounded-2xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4 shadow-xl">
+          <div className="bg-gradient-to-br from-indigo-950/40 via-slate-950 to-indigo-950/40 border border-indigo-900/30 p-5 rounded-2xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4 shadow-xl">
             <div className="flex items-center gap-3 w-full md:w-auto">
-              <div className="w-12 h-12 bg-indigo-500/10 border border-indigo-500/30 rounded-2xl flex items-center justify-center font-bold text-lg text-indigo-405 shrink-0 select-none">
+              <div className="w-12 h-12 bg-indigo-500/10 border border-indigo-500/30 rounded-2xl flex items-center justify-center font-bold text-lg text-indigo-400 shrink-0 select-none">
                 {currentUser.companyName.substring(0, 2).toUpperCase()}
               </div>
               <div className="min-w-0">
@@ -1194,25 +1789,632 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   setSuccessMsg("Synchronizing register with live database...");
                   try {
                     await pushServerSync();
-                    await pullServerSync();
+                    await pullServerSync(true);
                     loadTenants();
                     loadCustomersData();
-                    loadAccessLogsData();
+                    await loadAccessLogsData();
+                    loadCustomInvitesData();
+                    setSupportChats(getSupportChats());
+                    setActiveSessions(getActiveSessions());
                     onRefreshStats();
-                    setSuccessMsg("All credentials with system logs and user data tables synchronized.");
+                    showFeedbackSuccess("All credentials with system logs and user data tables synchronized.", 3000);
                   } catch (err: any) {
                     console.error("Sync error:", err);
-                    setSuccessMsg("Failed to fully sync register. Using memory tables backup.");
+                    showFeedbackError("Failed to fully sync register. Using local memory backup.", 3500);
                   } finally {
                     setIsSyncingRegister(false);
-                    setTimeout(() => setSuccessMsg(''), 3000);
                   }
                 }}
-                className={`px-3.5 py-1.5 bg-slate-900 hover:bg-slate-850 text-slate-200 hover:text-white font-extrabold text-[11px] uppercase tracking-wider rounded-lg border border-slate-800 hover:border-slate-700 flex items-center gap-1.5 transition cursor-pointer select-none ${isSyncingRegister ? 'opacity-70 pointer-events-none' : ''}`}
+                className={`px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-slate-200 hover:text-white font-extrabold text-[11px] uppercase tracking-wider rounded-lg border border-slate-800 hover:border-slate-700 flex items-center gap-1.5 transition cursor-pointer select-none ${isSyncingRegister ? 'opacity-70 pointer-events-none' : ''}`}
               >
-                <RefreshCw className={`w-3.5 h-3.5 text-sky-450 ${isSyncingRegister ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 text-sky-400 ${isSyncingRegister ? 'animate-spin' : ''}`} />
                 {isSyncingRegister ? 'Synchronizing...' : 'Sync System Register'}
               </button>
+            </div>
+          </div>
+
+          {/* LIVE ACTIVE TENANTS USING APP RIGHT NOW MONITOR */}
+          <div
+            className={`rounded-2xl p-4 sm:p-5 border shadow-xl transition-all ${
+              liveOtherSessions.length > 0
+                ? 'bg-gradient-to-r from-emerald-950/60 via-slate-900/90 to-emerald-950/40 border-emerald-500/45'
+                : 'bg-slate-900/50 border-slate-800'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="relative flex h-3.5 w-3.5 shrink-0">
+                  {liveOtherSessions.length > 0 && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  )}
+                  <span
+                    className={`relative inline-flex rounded-full h-3.5 w-3.5 ${
+                      liveOtherSessions.length > 0 ? 'bg-emerald-500' : 'bg-slate-600'
+                    }`}
+                  />
+                </span>
+                <div>
+                  <div className="text-xs sm:text-sm font-black text-white flex items-center gap-2 flex-wrap">
+                    <span>
+                      {liveOtherSessions.length > 0
+                        ? `🟢 ${liveOtherSessions.length} Tenant / User Abhi Live App Use Kar Raha Hai`
+                        : '⚪ Abhi Koi Aur Tenant App Use Nahi Kar Raha (0 Active Online)'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
+                        liveOtherSessions.length > 0
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-800 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      {liveDirectoryOnlineCount} Total Online
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {liveOtherSessions.length > 0
+                      ? 'Neeche unka naam, woh is waqt app ke kis hissay (screen) par hain, aur device live nazar aa raha hai.'
+                      : 'Jaise hi koi tenant app kholega ya istemal karega, woh yahan aur list mein 🟢 ACTIVE NOW badge ke sath foran dikhega.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setUnifiedFilter(unifiedFilter === 'online' ? 'all' : 'online')}
+                  className={`px-3 py-1.5 rounded-xl text-[10.5px] font-black uppercase tracking-wider border transition cursor-pointer ${
+                    unifiedFilter === 'online'
+                      ? 'bg-emerald-600 text-white border-emerald-400 shadow-lg'
+                      : 'bg-slate-950/80 hover:bg-emerald-950/60 text-emerald-300 border-emerald-500/35'
+                  }`}
+                >
+                  {unifiedFilter === 'online'
+                    ? '✓ Showing Online Only'
+                    : `🟢 Filter Online (${liveDirectoryOnlineCount})`}
+                </button>
+              </div>
+            </div>
+
+            {liveOtherSessions.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mt-4 pt-3.5 border-t border-emerald-500/20">
+                {liveOtherSessions.map((sess) => {
+                  const lastMs = Date.parse(sess.lastActiveTime || sess.updatedAt || '') || Date.now();
+                  const secsAgo = Math.max(0, Math.round((Date.now() - lastMs) / 1000));
+                  const agoLabel = secsAgo >= 60 ? `${Math.floor(secsAgo / 60)}m ago` : secsAgo > 2 ? `${secsAgo}s ago` : 'Just now';
+                  const matchingTenant = tenants.find((t) => t.id === sess.userId);
+
+                  return (
+                    <div
+                      key={`${sess.userId}-${sess.email}`}
+                      className="bg-slate-950/90 border border-emerald-500/35 rounded-xl p-3 flex items-start justify-between gap-2.5 shadow-md"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                          <span className="font-extrabold text-xs text-white truncate max-w-[160px]">
+                            {sess.companyName || 'Active User'}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-mono font-bold uppercase">
+                            Using App
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] font-mono text-indigo-300 truncate">{sess.email}</div>
+                        <div className="text-[10px] font-mono text-slate-400 flex items-center gap-2 flex-wrap">
+                          <span className="text-emerald-300 font-bold">📍 {sess.activeModule || 'Dashboard'}</span>
+                          <span>•</span>
+                          <span>{sess.deviceInfo || 'Browser'}</span>
+                          <span>•</span>
+                          <span className="text-amber-300 font-bold">{agoLabel}</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedChatUserEmail(sess.email);
+                            setActiveTab('chats');
+                          }}
+                          className="px-2 py-1 bg-indigo-950 hover:bg-indigo-900 text-indigo-200 border border-indigo-700/40 rounded-lg text-[9.5px] font-bold cursor-pointer"
+                          title="Send live support message to this user"
+                        >
+                          💬 Chat
+                        </button>
+                        {matchingTenant && (
+                          <button
+                            type="button"
+                            onClick={() => onImpersonate(matchingTenant)}
+                            className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-[9.5px] font-bold cursor-pointer"
+                            title="Open user workspace"
+                          >
+                            👁️ View
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* MASTER UNIFIED REGISTERED USERS LIST (ALL BUSINESSES & CUSTOMERS IN ONE VIEW) */}
+          <div className="bg-slate-900/70 border border-indigo-500/35 rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xl">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
+              <div>
+                <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2 flex-wrap">
+                  <Users className="w-5 h-5 text-emerald-400" />
+                  <span>All Registered Users Directory (تمام رجسٹرڈ صارفین کی مکمل فہرست)</span>
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-[10px] font-mono">
+                    {unifiedList.length} Total
+                  </span>
+                  {totalPending > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-black animate-pulse">
+                      ⏳ {totalPending} Pending Approval
+                    </span>
+                  )}
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Har registered user ka approval status, granted duration (kitne waqt ke liye hai), time extend aur block/unblock options ek hi list mein.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {totalPending > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleApproveAllPending}
+                    className="px-3 py-1.5 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-500 hover:to-emerald-600 text-white font-black text-[10px] uppercase tracking-wider rounded-lg transition shadow-md cursor-pointer flex items-center gap-1"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Approve All ({totalPending})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Filter Pills & Search */}
+            <div className="flex flex-col lg:flex-row gap-3">
+              <div className="relative flex-1">
+                <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                  <Search className="w-4 h-4 text-slate-500" />
+                </span>
+                <input
+                  type="text"
+                  placeholder="Search any registered user by name, email, phone, company, or ID..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-4 py-2 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl text-xs font-semibold text-white transition focus:ring-1 focus:ring-indigo-500 font-mono"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0 scrollbar-none">
+                {([
+                  { id: 'all', label: `All (${unifiedList.length})` },
+                  { id: 'online', label: `🟢 Active Now (${liveDirectoryOnlineCount})` },
+                  { id: 'pending', label: `⏳ Not Approved (${unifiedList.filter(u => !u.isApproved).length})` },
+                  { id: 'approved', label: `✓ Approved (${unifiedList.filter(u => u.isApproved).length})` },
+                  { id: 'expired', label: `⏰ Expiring / Expired (${unifiedList.filter(u => u.durationInfo.isExpired || u.durationInfo.tone === 'warning').length})` },
+                  { id: 'blocked', label: `🚫 Blocked (${unifiedList.filter(u => u.status === 'blocked').length})` },
+                  { id: 'merchants', label: `💼 Businesses (${tenants.length})` },
+                  { id: 'customers', label: `👤 Customers (${customers.length})` },
+                ] as const).map((pill) => (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    onClick={() => setUnifiedFilter(pill.id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold whitespace-nowrap transition cursor-pointer border ${
+                      unifiedFilter === pill.id
+                        ? pill.id === 'online'
+                          ? 'bg-emerald-600 text-white border-emerald-400 shadow-md'
+                          : 'bg-indigo-600 text-white border-indigo-400 shadow-md'
+                        : pill.id === 'online' && liveDirectoryOnlineCount > 0
+                        ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40 hover:bg-emerald-900/70'
+                        : 'bg-slate-950/70 text-slate-400 border-slate-800 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Unified Master Users Table */}
+            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/40">
+              <table className="w-full border-collapse text-left text-xs text-slate-300">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-900/80 uppercase text-[10px] tracking-wider text-slate-400 font-bold font-mono">
+                    <th className="px-4 py-3">Registered User & Contact</th>
+                    <th className="px-4 py-3">Approval & Status (منظوری)</th>
+                    <th className="px-4 py-3">Duration / Validity (کتنے وقت کے لیے)</th>
+                    <th className="px-4 py-3 text-right">Actions: Approve • Extend Time • Block</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {filteredUnified.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-5 py-10 text-center text-slate-500 italic">
+                        No matching registered users found in this filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredUnified.map((item) => {
+                      const isSelf = item.type === 'merchant' && item.rawId === currentUser.id;
+                      const isSuspendedNow = !!(
+                        item.tempSuspendedUntil &&
+                        (item.tempSuspendedUntil.includes('T')
+                          ? new Date(item.tempSuspendedUntil).getTime()
+                          : new Date(item.tempSuspendedUntil + 'T23:59:59').getTime()) > Date.now()
+                      );
+                      const isBlockedStatus = item.status === 'blocked' || isSuspendedNow;
+                      const liveSess = item.liveSession;
+                      const isOnline = item.isOnline;
+                      const liveSecsAgo = liveSess
+                        ? Math.max(0, Math.round((Date.now() - (Date.parse(liveSess.lastActiveTime || liveSess.updatedAt || '') || Date.now())) / 1000))
+                        : 0;
+                      const liveAgoText = liveSecsAgo >= 60 ? `${Math.floor(liveSecsAgo / 60)}m ago` : liveSecsAgo > 2 ? `${liveSecsAgo}s ago` : 'Just now';
+                      const tenantObj = item.type === 'merchant' ? tenants.find(t => t.id === item.rawId) : undefined;
+                      const customerObj = item.type === 'customer' ? customers.find(c => c.id === item.rawId) : undefined;
+
+                      return (
+                        <tr
+                          key={`${item.type}-${item.rawId}`}
+                          className={`hover:bg-slate-900/45 transition-colors ${
+                            !item.isApproved
+                              ? 'bg-amber-950/15'
+                              : isOnline
+                              ? 'bg-emerald-950/15'
+                              : isBlockedStatus
+                              ? 'bg-rose-950/10'
+                              : ''
+                          }`}
+                        >
+                          {/* Column 1: Identity, Email, Phone, Registered Date */}
+                          <td className="px-4 py-3.5 align-top">
+                            <div className="flex items-start gap-3">
+                              <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 select-none border mt-0.5 ${
+                                isOnline
+                                  ? 'bg-emerald-950/60 text-emerald-400 border-emerald-500/35 font-mono'
+                                  : item.type === 'merchant'
+                                  ? 'bg-indigo-950/60 text-indigo-300 border-indigo-900/40'
+                                  : 'bg-sky-950/60 text-sky-300 border-sky-900/40 font-mono'
+                              }`}>
+                                {(item.name || 'US').substring(0, 2).toUpperCase()}
+                              </div>
+                              <div className="min-w-0 space-y-1">
+                                <div className="font-extrabold text-white text-sm flex items-center gap-1.5 flex-wrap">
+                                  <span>{item.name}</span>
+                                  {item.type === 'merchant' ? (
+                                    <span className="bg-indigo-950/80 border border-indigo-800/60 text-indigo-300 text-[8.5px] font-bold px-1.5 py-0.5 rounded uppercase font-mono">
+                                      💼 Business {item.role === 'admin' ? '• Admin' : ''}
+                                    </span>
+                                  ) : (
+                                    <span className="bg-sky-950/80 border border-sky-800/60 text-sky-300 text-[8.5px] font-bold px-1.5 py-0.5 rounded uppercase font-mono">
+                                      👤 Customer
+                                    </span>
+                                  )}
+                                  {item.isGuestPass && (
+                                    <span className="bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[8.5px] px-1.5 py-0.5 rounded font-mono font-bold">
+                                      ⏱️ 24h Trial
+                                    </span>
+                                  )}
+                                  {isSelf && (
+                                    <span className="bg-violet-950/80 border border-violet-700/60 text-violet-300 text-[8.5px] px-1.5 py-0.5 rounded uppercase font-bold font-mono">
+                                      YOU
+                                    </span>
+                                  )}
+                                  {isOnline && (
+                                    <span className="bg-emerald-950 text-emerald-300 text-[8.5px] font-extrabold uppercase px-1.5 py-0.5 rounded border border-emerald-500/45 flex items-center gap-1 font-mono">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                                      ACTIVE IN APP
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-2 flex-wrap text-[11px] font-mono">
+                                  <span className="text-indigo-300 font-semibold select-all">{item.email || 'No email'}</span>
+                                  {item.phone && (
+                                    <span className="text-emerald-400 font-bold flex items-center gap-1 select-all">
+                                      • {item.phone}
+                                      <a
+                                        href={`https://wa.me/${item.phone.replace(/[^\d+]/g, '')}?text=${encodeURIComponent(`Salam ${item.name}! Super Admin message.`)}`}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        title="Chat on WhatsApp"
+                                        className="p-0.5 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/50 text-emerald-300 rounded transition"
+                                      >
+                                        <MessageCircle className="w-3 h-3" />
+                                      </a>
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="text-[10px] text-slate-500 font-mono flex items-center gap-2 flex-wrap">
+                                  <span>{item.storeContext}</span>
+                                  <span>•</span>
+                                  <span>Reg: {item.createdAt ? item.createdAt.split('T')[0] : 'N/A'}</span>
+                                  {item.lastLoginTime && (
+                                    <>
+                                      <span>•</span>
+                                      <span className="text-amber-400/90">
+                                        Last login: {new Date(item.lastLoginTime).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+
+                          {/* Column 2: Approval Status + Live Usage Presence */}
+                          <td className="px-4 py-3.5 align-top">
+                            <div className="space-y-1.5">
+                              {item.isApproved ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase font-mono bg-emerald-950/70 text-emerald-300 border border-emerald-500/35">
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                                  Approved (منظور شدہ)
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase font-mono bg-amber-950/80 text-amber-300 border border-amber-500/50 animate-pulse">
+                                  <Clock className="w-3.5 h-3.5 text-amber-400" />
+                                  Not Approved (منظوری باقی)
+                                </span>
+                              )}
+
+                              <div>
+                                {isBlockedStatus ? (
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[9px] uppercase font-bold font-mono border bg-rose-950/90 text-rose-300 border-rose-500/40">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                    🚫 BLOCKED (بلاک ہے)
+                                  </span>
+                                ) : isOnline ? (
+                                  <div className="space-y-1">
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[9.5px] uppercase font-black font-mono border bg-emerald-600/25 text-emerald-300 border-emerald-400/60 shadow-sm">
+                                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                                      🟢 ONLINE NOW (استعمال کر رہا ہے)
+                                    </span>
+                                    <div className="text-[9.5px] font-mono text-emerald-300/90 pl-1">
+                                      📍 {liveSess?.activeModule || 'Dashboard'} • {liveAgoText}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[9px] uppercase font-bold font-mono border bg-slate-900/90 text-slate-400 border-slate-700/70">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
+                                    ⚪ OFFLINE • Account Enabled
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+
+                          {/* Column 3: Duration / Remaining Time */}
+                          <td className="px-4 py-3.5 align-top">
+                            <div className="space-y-1">
+                              <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-extrabold font-mono border ${
+                                item.durationInfo.tone === 'expired'
+                                  ? 'bg-rose-950/80 text-rose-300 border-rose-500/40'
+                                  : item.durationInfo.tone === 'warning'
+                                  ? 'bg-amber-950/80 text-amber-300 border-amber-500/40'
+                                  : item.durationInfo.tone === 'permanent'
+                                  ? 'bg-indigo-950/80 text-indigo-200 border-indigo-500/40'
+                                  : 'bg-emerald-950/70 text-emerald-300 border-emerald-500/35'
+                              }`}>
+                                {item.durationInfo.label}
+                              </span>
+                              <div className="text-[10px] text-slate-400 font-mono">
+                                {item.durationInfo.subtext}
+                              </div>
+                              {item.tempSuspendedUntil && (item.tempSuspendedUntil.includes('T') ? new Date(item.tempSuspendedUntil).getTime() : new Date(item.tempSuspendedUntil + 'T23:59:59').getTime()) > Date.now() && (
+                                <div className="text-[9.5px] text-rose-400 font-bold">
+                                  ⏸️ Suspended until {item.tempSuspendedUntil.split('T')[0]}
+                                </div>
+                              )}
+                              {!isSelf && item.role !== 'admin' && (
+                                <div className="flex items-center gap-1 flex-wrap pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInlineQuickExtend(item.type, item.rawId, '30d')}
+                                    className={`px-2 py-0.5 rounded text-[9.5px] font-extrabold font-mono border transition cursor-pointer ${
+                                      item.durationInfo.isExpired
+                                        ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400/50 text-white shadow-sm animate-pulse'
+                                        : 'bg-emerald-950/60 hover:bg-emerald-900 border-emerald-500/35 text-emerald-300'
+                                    }`}
+                                    title={item.durationInfo.isExpired ? 'Renew expired access for +30 Days' : 'Renew / extend expiry by +30 Days'}
+                                  >
+                                    🔄 {item.durationInfo.isExpired ? 'Renew +30d' : '+30d'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInlineQuickExtend(item.type, item.rawId, '365d')}
+                                    className="px-1.5 py-0.5 rounded text-[9.5px] font-bold font-mono bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-500/35 text-indigo-300 transition cursor-pointer"
+                                    title="Renew / extend expiry by +1 Year"
+                                  >
+                                    +1y
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (item.type === 'merchant' && tenantObj) {
+                                        handleOpenTimeModal(tenantObj);
+                                      } else if (item.type === 'customer' && customerObj) {
+                                        handleOpenCustomerTimeModal(customerObj);
+                                      }
+                                    }}
+                                    className="px-2 py-0.5 rounded text-[9.5px] font-bold bg-amber-950/60 hover:bg-amber-900 border border-amber-500/35 text-amber-300 transition cursor-pointer"
+                                    title="Pick custom renewal date or duration"
+                                  >
+                                    📅 Renew / Set Date
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+
+                          {/* Column 4: Approve, Quick Extend Time, Block/Unblock, Password/Delete */}
+                          <td className="px-4 py-3.5 align-top text-right">
+                            <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                              {/* Approve / Hold Button */}
+                              {!item.isApproved ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (item.type === 'merchant' && tenantObj) {
+                                      handleApproveTenantQuick(tenantObj);
+                                    } else {
+                                      handleToggleCustomerApprovalGlobal(item.rawId);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1.5 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-500 hover:to-emerald-600 text-white font-black rounded-lg text-[10px] uppercase tracking-wider transition cursor-pointer shadow-md flex items-center gap-1"
+                                  title="Approve this registration immediately"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Approve
+                                </button>
+                              ) : !isSelf && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (item.type === 'merchant' && tenantObj) {
+                                      handleToggleTenantApprovalQuick(tenantObj);
+                                    } else {
+                                      handleToggleCustomerApprovalGlobal(item.rawId);
+                                    }
+                                  }}
+                                  className="px-2 py-1.5 bg-slate-900 hover:bg-amber-950/80 border border-slate-800 hover:border-amber-500/40 text-slate-400 hover:text-amber-300 rounded-lg text-[10px] font-bold transition cursor-pointer"
+                                  title="Revoke approval (move to Pending)"
+                                >
+                                  Unapprove
+                                </button>
+                              )}
+
+                              {/* Inline Quick Renew & Extend Time Pills + Full Time Manager Button */}
+                              {!isSelf && item.role !== 'admin' && (
+                                <div className="inline-flex items-center rounded-lg border border-amber-500/35 bg-amber-950/30 overflow-hidden">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInlineQuickExtend(item.type, item.rawId, '7d')}
+                                    className="px-2 py-1.5 text-[10px] font-mono font-bold text-amber-200 hover:bg-amber-900/70 hover:text-white transition cursor-pointer border-r border-amber-500/25"
+                                    title="Quick extend access by +7 Days"
+                                  >
+                                    +7d
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInlineQuickExtend(item.type, item.rawId, '30d')}
+                                    className={`px-2 py-1.5 text-[10px] font-mono font-bold transition cursor-pointer border-r border-amber-500/25 ${
+                                      item.durationInfo.isExpired
+                                        ? 'bg-emerald-600/80 text-white hover:bg-emerald-500'
+                                        : 'text-amber-200 hover:bg-amber-900/70 hover:text-white'
+                                    }`}
+                                    title={item.durationInfo.isExpired ? 'Renew expired account for +30 Days' : 'Quick extend access by +30 Days'}
+                                  >
+                                    {item.durationInfo.isExpired ? 'Renew +30d' : '+30d'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInlineQuickExtend(item.type, item.rawId, '365d')}
+                                    className="px-2 py-1.5 text-[10px] font-mono font-bold text-amber-200 hover:bg-amber-900/70 hover:text-white transition cursor-pointer border-r border-amber-500/25"
+                                    title="Renew / extend access by +1 Year"
+                                  >
+                                    +1y
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (item.type === 'merchant' && tenantObj) {
+                                        handleOpenTimeModal(tenantObj);
+                                      } else if (item.type === 'customer' && customerObj) {
+                                        handleOpenCustomerTimeModal(customerObj);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1.5 text-[10px] font-bold text-amber-300 hover:bg-amber-800/70 hover:text-white transition cursor-pointer flex items-center gap-1"
+                                    title="Open full expiry & renewal manager (24h, days, 1yr, permanent, custom date)"
+                                  >
+                                    <Timer className="w-3 h-3" />
+                                    Renew / Time
+                                  </button>
+                                </div>
+                              )}
+
+                              {/* Block / Unblock Button */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isSelf) return;
+                                  if (item.type === 'merchant') {
+                                    handleToggleTenantBlockGlobal(item.rawId);
+                                  } else {
+                                    handleToggleCustomerBlockGlobal(item.rawId);
+                                  }
+                                }}
+                                disabled={isSelf}
+                                className={`px-2.5 py-1.5 text-[10px] font-black uppercase rounded-lg border transition shrink-0 ${
+                                  isSelf
+                                    ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed'
+                                    : isBlockedStatus
+                                    ? 'bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border-emerald-700/60 hover:text-white cursor-pointer'
+                                    : 'bg-rose-950 hover:bg-rose-900 text-rose-300 border-rose-700/60 hover:text-white cursor-pointer'
+                                }`}
+                                title={isBlockedStatus ? 'Unblock / Restore access' : 'Block user access immediately'}
+                              >
+                                {isSelf ? 'ROOT IMMUNE' : isBlockedStatus ? '✓ Unblock' : '🚫 Block'}
+                              </button>
+
+                              {/* Business Extra Controls: Password, Edit, Login As, Delete */}
+                              {item.type === 'merchant' && tenantObj && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleQuickResetPassword(tenantObj)}
+                                    className="p-1.5 bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-700/50 text-indigo-300 rounded-lg transition cursor-pointer"
+                                    title="View / Reset Password"
+                                  >
+                                    <Key className="w-3.5 h-3.5" />
+                                  </button>
+                                  {!isSelf && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onImpersonate(tenantObj)}
+                                      className="p-1.5 bg-slate-900 hover:bg-indigo-950 border border-slate-800 hover:border-indigo-500/40 text-indigo-300 rounded-lg transition cursor-pointer"
+                                      title="Login As This Business"
+                                    >
+                                      <Fingerprint className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEdit(tenantObj)}
+                                    className="p-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-lg transition cursor-pointer"
+                                    title="Edit Full Details"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+
+                              {!isSelf && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (item.type === 'merchant' && tenantObj) {
+                                      handleRejectTenantQuick(tenantObj);
+                                    } else {
+                                      handleRejectCustomerQuick(item.rawId);
+                                    }
+                                  }}
+                                  className="p-1.5 bg-rose-950/40 hover:bg-rose-900/80 border border-rose-900/40 text-rose-300 rounded-lg transition cursor-pointer"
+                                  title="Reject / Delete Account"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
 
@@ -1301,13 +2503,15 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                         </div>
                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                           {pendingTenants.map(tenant => {
-                            const waApprovalNotice = encodeURIComponent(
-                              `Salam ${tenant.companyName}!\n\nYour ERP Workspace on Biz Suite has been APPROVED by Super Admin Irfan Saeed.\n\nYou can now log in to your account here:\n${window.location.origin}/?autologin=${encodeURIComponent(tenant.email)}\n\nWelcome aboard!`
+                            const baseUrl = getBaseAppUrl();
+                            const waApprovalMsg = `Salam ${tenant.companyName}!\n\nYour ERP Workspace on Biz Suite has been APPROVED by Super Admin.\n\nYou can now log in to your account here:\n${baseUrl}/?autologin=${encodeURIComponent(tenant.email)}\n\nWelcome aboard!`;
+                            const waDirectUrl = buildWhatsAppLink(
+                              tenant.phone || '',
+                              tenant.phone
+                                ? waApprovalMsg
+                                : `Salam ${tenant.companyName}! This is Super Admin regarding your Biz Suite ERP registration (${tenant.email}).`,
+                              tenant.currency
                             );
-                            const waRejectNotice = encodeURIComponent(
-                              `Salam ${tenant.companyName}!\n\nThis is regarding your registration request on Biz Suite ERP. Please contact Super Admin Irfan Saeed for verification.`
-                            );
-                            const cleanPhone = (tenant.phone || '').replace(/[^\d+]/g, '');
 
                             return (
                               <div
@@ -1330,10 +2534,13 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                       </span>
                                       <button
                                         type="button"
-                                        onClick={() => {
-                                          navigator.clipboard.writeText(tenant.email);
-                                          setSuccessMsg(`Copied email: ${tenant.email}`);
-                                          setTimeout(() => setSuccessMsg(''), 2000);
+                                        onClick={async () => {
+                                          const copied = await copyTextToClipboard(tenant.email);
+                                          if (copied) {
+                                            showFeedbackSuccess(`Copied email: ${tenant.email}`, 2000);
+                                          } else {
+                                            showFeedbackError('Could not copy email to clipboard.');
+                                          }
                                         }}
                                         className="p-1 text-slate-400 hover:text-white bg-slate-900 hover:bg-slate-800 rounded text-[10px] transition cursor-pointer"
                                         title="Copy Email Address"
@@ -1341,7 +2548,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                         <Copy className="w-3 h-3" />
                                       </button>
                                       <a
-                                        href={`mailto:${tenant.email}?subject=Biz Suite ERP Account Registration Approval&body=Salam ${tenant.companyName},`}
+                                        href={buildMailtoLink(tenant.email, 'Biz Suite ERP Account Registration Approval', `Salam ${tenant.companyName},`)}
                                         className="p-1 text-slate-400 hover:text-white bg-slate-900 hover:bg-slate-800 rounded text-[10px] transition"
                                         title="Send Email"
                                       >
@@ -1403,29 +2610,20 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                     </button>
 
                                     {/* WhatsApp Direct Contact Button */}
-                                    {cleanPhone ? (
-                                      <a
-                                        href={`https://wa.me/${cleanPhone}?text=${waApprovalNotice}`}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="py-2.5 px-3 bg-emerald-950 hover:bg-emerald-900 text-emerald-300 hover:text-white border border-emerald-900/60 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5"
-                                        title="Chat on WhatsApp"
-                                      >
-                                        <MessageCircle className="w-4 h-4 text-emerald-300" />
-                                        <span>WhatsApp</span>
-                                      </a>
-                                    ) : (
-                                      <a
-                                        href={`https://wa.me/?text=${encodeURIComponent(`Salam ${tenant.companyName}! This is Super Admin Irfan Saeed regarding your Biz Suite ERP registration (${tenant.email}).`)}`}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5"
-                                        title="Share on WhatsApp"
-                                      >
-                                        <MessageCircle className="w-4 h-4 text-slate-300" />
-                                        <span>WhatsApp</span>
-                                      </a>
-                                    )}
+                                    <a
+                                      href={waDirectUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className={`py-2.5 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 ${
+                                        tenant.phone
+                                          ? 'bg-emerald-950 hover:bg-emerald-900 text-emerald-300 hover:text-white border border-emerald-900/60'
+                                          : 'bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800'
+                                      }`}
+                                      title={tenant.phone ? 'Chat on WhatsApp' : 'Share on WhatsApp'}
+                                    >
+                                      <MessageCircle className={`w-4 h-4 ${tenant.phone ? 'text-emerald-300' : 'text-slate-300'}`} />
+                                      <span>WhatsApp</span>
+                                    </a>
                                   </div>
                                 </div>
                               </div>
@@ -1724,7 +2922,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                       required
                       value={inviteCustomDate}
                       onChange={(e) => setInviteCustomDate(e.target.value)}
-                      min={new Date().toISOString().split('T')[0]}
+                      min={new Date().toLocaleDateString('en-CA')}
                       className="w-full bg-black/50 border border-indigo-900/60 focus:border-indigo-400 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none font-mono"
                     />
                   </div>
@@ -1856,12 +3054,12 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                     All Generated Custom Direct Links ({customInvites.length})
                   </h4>
                   <div className="flex items-center gap-2">
-                    {customInvites.some(inv => inv.status === 'revoked' || (inv.expiresAt && new Date(inv.expiresAt).getTime() < Date.now())) && (
+                    {customInvites.some(inv => inv.status !== 'active' || (inv.expiresAt && new Date(inv.expiresAt).getTime() < Date.now())) && (
                       <button
                         type="button"
                         onClick={handleClearInactiveInvites}
                         className="px-2.5 py-1 bg-slate-800 hover:bg-rose-950 hover:text-rose-300 border border-slate-700 text-slate-300 rounded-lg text-[11px] font-bold transition cursor-pointer flex items-center gap-1"
-                        title="Clean up all expired or revoked invite links"
+                        title="Clean up all expired, used, or revoked invite links"
                       >
                         <Trash2 className="w-3 h-3 text-slate-400 hover:text-rose-400" />
                         <span>Clear Inactive Links</span>
@@ -1892,15 +3090,15 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           const displayStatus = inv.status === 'revoked' ? 'Revoked' : (inv.status === 'used' ? 'Claimed / Used' : (isExpired ? 'Expired' : 'Active'));
                           
                           const inviteUrl = `${getBaseAppUrl()}/?inviteToken=${inv.id}`;
-                          const waText = encodeURIComponent(`Salam! Here is your official direct access link to ERP Workspace:\n\n🔗 ${inviteUrl}\n⏱️ Validity: ${inv.durationLabel}\n🏢 Company: ${inv.companyName || 'Business'}`);
-                          const mailSubject = encodeURIComponent(`Official ERP Workspace Invitation - ${inv.companyName || 'Direct Access'}`);
-                          const mailBody = encodeURIComponent(`Salam / Hello,\n\nYou have been invited to the ERP Workspace.\n\nDirect Access Link: ${inviteUrl}\nValidity: ${inv.durationLabel}\nExpiry: ${inv.expiresAt || 'Lifetime Permanent'}\n\nPlease click the link to activate your account.\n\nRegards,\nSuper Admin`);
+                          const waMessage = `Salam! Here is your official direct access link to ERP Workspace:\n\n🔗 ${inviteUrl}\n⏱️ Validity: ${inv.durationLabel}\n🏢 Company: ${inv.companyName || 'Business'}`;
+                          const mailSubject = `Official ERP Workspace Invitation - ${inv.companyName || 'Direct Access'}`;
+                          const mailBody = `Salam / Hello,\n\nYou have been invited to the ERP Workspace.\n\nDirect Access Link: ${inviteUrl}\nValidity: ${inv.durationLabel}\nExpiry: ${inv.expiresAt ? inv.expiresAt.split('T')[0] : 'Lifetime Permanent'}\n\nPlease click the link to activate your account.\n\nRegards,\nSuper Admin`;
 
                           return (
                             <tr key={inv.id} className="hover:bg-slate-900/50 transition">
                               <td className="py-3 px-3">
                                 <div className="font-bold text-white text-xs">{inv.email}</div>
-                                <div className="text-[10px] text-slate-500">Created: {inv.createdAt}</div>
+                                <div className="text-[10px] text-slate-500">Created: {inv.createdAt ? inv.createdAt.split('T')[0] : 'Recent'}</div>
                               </td>
                               <td className="py-3 px-3 font-sans">
                                 <div className="text-slate-200 text-xs font-bold">{inv.companyName || '—'}</div>
@@ -1908,7 +3106,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                   <div className="flex items-center gap-1.5 mt-0.5">
                                     <span className="text-[11px] text-emerald-400 font-mono font-bold">{inv.phone}</span>
                                     <a
-                                      href={`https://wa.me/${inv.phone.replace(/[^\d+]/g, '')}?text=${waText}`}
+                                      href={buildWhatsAppLink(inv.phone, waMessage)}
                                       target="_blank"
                                       rel="noreferrer"
                                       title="Chat on WhatsApp"
@@ -1938,7 +3136,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                 </span>
                               </td>
                               <td className="py-3 px-3 text-slate-300 text-xs">
-                                {inv.expiresAt ? inv.expiresAt : <span className="text-amber-400 font-bold">👑 Lifetime</span>}
+                                {inv.expiresAt ? inv.expiresAt.split('T')[0] : <span className="text-amber-400 font-bold">👑 Lifetime</span>}
                               </td>
                               <td className="py-3 px-3">
                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
@@ -1970,7 +3168,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
                                   {/* WhatsApp Direct Send Button */}
                                   <a
-                                    href={`https://wa.me/${inv.phone ? inv.phone.replace(/[^\d+]/g, '') : ''}?text=${waText}`}
+                                    href={buildWhatsAppLink(inv.phone || '', waMessage)}
                                     target="_blank"
                                     rel="noreferrer"
                                     title="Send Direct via WhatsApp"
@@ -1982,7 +3180,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
                                   {/* Email Direct Send Button */}
                                   <a
-                                    href={`mailto:${inv.email}?subject=${mailSubject}&body=${mailBody}`}
+                                    href={buildMailtoLink(inv.email, mailSubject, mailBody)}
                                     title="Send Direct via Email"
                                     className="p-1.5 bg-indigo-950 hover:bg-indigo-900 border border-indigo-800/60 text-indigo-300 rounded-lg transition flex items-center gap-1"
                                   >
@@ -2168,7 +3366,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </div>
 
           {/* REAL-TIME ONLINE ACTIVE USER SESSIONS PANEL */}
-          <div className="bg-slate-900 border border-slate-850 rounded-2xl p-5 space-y-4 shadow-2xl animate-fadeIn">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl animate-fadeIn">
             <div className="flex justify-between items-center flex-wrap gap-2 pb-3 border-b border-indigo-950/35">
               <div>
                 <h3 className="text-white text-xs font-black uppercase tracking-wider flex items-center gap-2">
@@ -2186,7 +3384,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   setIsRefreshingSessions(true);
                   // Sync with actual cloud database entries
                   await pushServerSync();
-                  await pullServerSync();
+                  await pullServerSync(true);
                   setActiveSessions(getActiveSessions());
                   loadTenants(); // update online status blocks
                   setIsRefreshingSessions(false);
@@ -2201,7 +3399,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             </div>
 
             {activeSessions.length === 0 ? (
-              <div className="text-center py-8 text-slate-500 text-xs italic bg-slate-950/30 rounded-xl border border-dashed border-slate-850/60">
+              <div className="text-center py-8 text-slate-500 text-xs italic bg-slate-950/30 rounded-xl border border-dashed border-slate-800/60">
                 👤 No users logged in currently. (Sessions prune after 5 minutes of inactivity)
               </div>
             ) : (
@@ -2234,13 +3432,13 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           ? 'border-rose-900/50 shadow-lg shadow-rose-950/5'
                           : isCustomer
                           ? 'border-sky-900/40 hover:border-sky-700/50 shadow-md shadow-sky-950/5'
-                          : 'border-slate-850 hover:border-slate-800 shadow-md shadow-black/10'
+                          : 'border-slate-800 hover:border-slate-800 shadow-md shadow-black/10'
                       }`}
                     >
                       {/* Live green dot pin */}
                       <span className="absolute top-3 right-3 flex h-2 w-2">
                         <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${isBlocked ? 'bg-rose-400' : isCustomer ? 'bg-sky-400' : 'bg-emerald-400'}`}></span>
-                        <span className={`relative inline-flex rounded-full h-2 w-2 ${isBlocked ? 'bg-rose-500' : isCustomer ? 'bg-sky-550' : 'bg-emerald-500'}`}></span>
+                        <span className={`relative inline-flex rounded-full h-2 w-2 ${isBlocked ? 'bg-rose-500' : isCustomer ? 'bg-sky-500' : 'bg-emerald-500'}`}></span>
                       </span>
 
                       <div className="space-y-2 text-xs">
@@ -2303,7 +3501,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                 if (matchingTenant) {
                                   onImpersonate(matchingTenant);
                                 } else {
-                                  alert('Tenant matching key fallback triggered.');
+                                  showFeedbackError('Could not locate matching tenant record for this live session. Try refreshing the register.');
                                 }
                               }}
                               className="flex-1 py-1 text-[9px] font-bold uppercase tracking-wider bg-indigo-950/50 hover:bg-indigo-600 border border-indigo-900/40 hover:border-indigo-500 text-indigo-300 hover:text-white rounded-lg transition-all text-center cursor-pointer"
@@ -2349,12 +3547,12 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             <div className="flex justify-between items-center flex-wrap gap-2 pb-3 border-b border-indigo-950/35">
               <div>
                 <h3 className="text-white text-xs font-black uppercase tracking-wider flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-emerald-450 animate-ping shrink-0" />
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
                   Live Footprints & Login History
                 </h3>
                 <p className="text-[10px] text-slate-400 mt-0.5">Real-time terminal footprints detected across the network with active security command flags.</p>
               </div>
-              <div className="text-[9px] font-mono text-slate-400 uppercase font-black bg-slate-900/60 px-2.5 py-1 rounded border border-slate-850">
+              <div className="text-[9px] font-mono text-slate-400 uppercase font-black bg-slate-900/60 px-2.5 py-1 rounded border border-slate-800">
                 Logged Tracks: <span className="text-emerald-400 font-extrabold">{accessLogs.length} Events</span>
               </div>
             </div>
@@ -2383,8 +3581,8 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                         isSelfLog
                           ? 'bg-violet-950/15 border-violet-900/30'
                           : isBlocked 
-                          ? 'bg-rose-955/10 border-rose-900/50 text-rose-300 shadow-lg shadow-rose-950/10' 
-                          : 'bg-slate-900/40 border-slate-850 hover:bg-slate-900 text-slate-300'
+                          ? 'bg-rose-950/10 border-rose-900/50 text-rose-300 shadow-lg shadow-rose-950/10' 
+                          : 'bg-slate-900/40 border-slate-800 hover:bg-slate-900 text-slate-300'
                       } flex flex-col justify-between gap-3 text-xs`}
                     >
                       <div className="space-y-1.5">
@@ -2395,8 +3593,8 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           </div>
                           <span className={`px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase font-mono tracking-widest border shrink-0 ${
                             isMerchant 
-                              ? 'bg-indigo-950/80 text-indigo-350 border-indigo-900/40' 
-                              : 'bg-sky-950/80 text-sky-350 border-sky-900/40'
+                              ? 'bg-indigo-950/80 text-indigo-300 border-indigo-900/40' 
+                              : 'bg-sky-950/80 text-sky-300 border-sky-900/40'
                           }`}>
                             {isMerchant ? '💼 MERCHANT' : '👤 CUSTOMER'}
                           </span>
@@ -2427,7 +3625,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                             setSuccessMsg(`Status re-verified for ${log.name}`);
                             setTimeout(() => setSuccessMsg(''), 1500);
                           }}
-                          className="p-1.5 bg-slate-950 hover:bg-slate-900 text-slate-400 hover:text-white border border-slate-850 hover:border-slate-800 rounded-lg transition cursor-pointer"
+                          className="p-1.5 bg-slate-950 hover:bg-slate-900 text-slate-400 hover:text-white border border-slate-800 hover:border-slate-800 rounded-lg transition cursor-pointer"
                           title="Verify identity credentials live status"
                         >
                           <RefreshCw className="w-3.5 h-3.5 active:animate-spin" />
@@ -2467,314 +3665,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             )}
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-850">
-            {/* Search Input Box */}
-            <div className="relative flex-1">
-              <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                <Search className="w-4 h-4 text-slate-500" />
-              </span>
-              <input
-                type="text"
-                placeholder="Search unified master list of all portal users by mobile phone, email, name, status, or raw keys..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-2 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-lg text-xs font-semibold text-white transition focus:ring-1 focus:ring-indigo-500 font-mono"
-              />
-            </div>
-
-            {/* Total Counters */}
-            <div className="flex items-center gap-2 font-mono text-[10px] bg-slate-950/40 border border-slate-900 px-3.5 py-1.5 rounded-lg text-slate-400 select-none">
-              <span>Searched: <strong>{filteredUnified.length}</strong></span>
-              <span className="text-slate-500">/</span>
-              <span>Total Keys: <strong>{unifiedList.length}</strong></span>
-            </div>
-          </div>
-
-          {/* Combined Users Table */}
-          <div className="overflow-x-auto rounded-xl border border-slate-850 bg-slate-900/20">
-            <table className="w-full border-collapse text-left text-xs text-slate-300">
-              <thead>
-                <tr className="border-b border-slate-850 bg-slate-900/60 uppercase text-[10px] tracking-wider text-slate-400 font-bold font-mono">
-                  <th className="px-5 py-3.5">Unified User & Role Group</th>
-                  <th className="px-5 py-3.5">Registered Email</th>
-                  <th className="px-5 py-3.5">Mobile Contact / Phone</th>
-                  <th className="px-5 py-3.5">Store Brand Location</th>
-                  <th className="px-5 py-3.5">Registration & Login Trace</th>
-                  <th className="px-5 py-3.5">Approval & Lock Status</th>
-                  <th className="px-5 py-3.5 text-right">Instant Command Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-850/80">
-                {filteredUnified.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-5 py-10 text-center text-slate-500 italic">
-                      No matching user records available in unified datastore.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredUnified.map((item) => {
-                    const isSelf = item.type === 'merchant' && item.rawId === currentUser.id;
-                    const isBlockedStatus = item.status === 'blocked';
-
-                    const isOnline = item.type === 'merchant' && activeSessions.some(sess => sess.userId === item.rawId);
-
-                    return (
-                      <tr key={`${item.type}-${item.rawId}`} className="hover:bg-slate-900/30 transition-colors">
-                        <td className="px-5 py-4">
-                          <div className="flex items-center gap-3">
-                            <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-xs shrink-0 select-none border ${
-                              isOnline
-                                ? 'bg-emerald-950/55 text-emerald-405 border-emerald-500/25 animate-pulse font-mono'
-                                : item.type === 'merchant'
-                                ? 'bg-indigo-950/50 text-indigo-400 border-indigo-900/30'
-                                : 'bg-sky-950/50 text-sky-400 border-sky-900/30 font-mono'
-                            }`}>
-                              {item.name.substring(0, 2).toUpperCase()}
-                            </div>
-                            <div>
-                              <div className="font-extrabold text-white text-sm flex items-center gap-1.5 flex-wrap">
-                                <span>{item.name}</span>
-                                {item.type === 'merchant' ? (
-                                  <span className="bg-indigo-950/70 border border-indigo-900/40 text-indigo-300 text-[8px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wide font-mono">💼 MERCHANT</span>
-                                ) : (
-                                  <span className="bg-sky-950/70 border border-sky-900/40 text-sky-300 text-[8px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wide font-mono">👤 CUSTOMER</span>
-                                )}
-                                {isSelf && (
-                                  <span className="bg-violet-950/70 border border-violet-900/50 text-violet-400 text-[8px] px-1.5 py-0.5 rounded uppercase font-bold tracking-widest animate-pulse font-mono">YOU</span>
-                                )}
-                                {isOnline && (
-                                  <span className="bg-emerald-950 text-emerald-450 text-[8px] font-extrabold uppercase px-1.5 py-0.5 rounded border border-emerald-500/35 tracking-wider flex items-center gap-1 shrink-0 animate-pulse font-mono">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                                    ONLINE NOW
-                                  </span>
-                                )}
-                                
-                                {/* Row refresh button */}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    loadTenants();
-                                    loadCustomersData();
-                                    setSuccessMsg(`Status updated for ${item.name}`);
-                                    setTimeout(() => setSuccessMsg(''), 1500);
-                                  }}
-                                  className="p-1 text-slate-500 hover:text-sky-450 hover:bg-slate-800 rounded transition cursor-pointer shrink-0"
-                                  title="Check/Refresh user details"
-                                >
-                                  <RefreshCw className="w-3 h-3 active:animate-spin" />
-                                </button>
-                              </div>
-                              <div className="text-slate-500 text-[9.5px] font-mono mt-0.5">ID: {item.rawId}</div>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="px-5 py-4 font-mono text-[11px] text-slate-300 select-all font-bold">
-                          {item.email}
-                        </td>
-                        <td className="px-5 py-4 font-mono text-[11px] text-slate-300">
-                          {item.phone ? (
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-bold text-emerald-400 select-all">{item.phone}</span>
-                              <a
-                                href={`https://wa.me/${item.phone.replace(/[^\d+]/g, '')}?text=${encodeURIComponent(`Salam ${item.name}! Super Admin message.`)}`}
-                                target="_blank"
-                                rel="noreferrer"
-                                title="Chat on WhatsApp"
-                                className="p-1 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/50 text-emerald-300 rounded transition"
-                              >
-                                <MessageCircle className="w-3 h-3" />
-                              </a>
-                              <a
-                                href={`tel:${item.phone}`}
-                                title="Call Phone"
-                                className="p-1 bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/50 text-indigo-300 rounded transition"
-                              >
-                                <Phone className="w-3 h-3" />
-                              </a>
-                            </div>
-                          ) : (
-                            <div className="flex items-center gap-1">
-                              <span className="text-slate-600 italic text-[10.5px]">None</span>
-                              {item.type === 'merchant' && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const match = tenants.find(t => t.id === item.rawId);
-                                    if (match) handleOpenEdit(match);
-                                  }}
-                                  className="text-[9.5px] text-amber-400 hover:text-amber-300 font-sans cursor-pointer ml-1"
-                                >
-                                  + Add Mobile
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-5 py-4">
-                          <span className="text-slate-200 font-medium">{item.storeContext}</span>
-                        </td>
-                        <td className="px-5 py-4 text-slate-500 font-mono text-[10px]">
-                          <div className="space-y-1">
-                            <div><span className="text-slate-600 font-bold block sm:inline">Reg:</span> <span className="text-slate-300 font-medium">{item.createdAt}</span></div>
-                            {item.lastLoginTime ? (
-                              <div>
-                                <span className="text-slate-600 font-bold block sm:inline">Active:</span>{' '}
-                                <span className="text-amber-400 font-bold">
-                                  {new Date(item.lastLoginTime).toLocaleString('en-GB', {
-                                    day: '2-digit',
-                                    month: 'short',
-                                    hour: '2-digit',
-                                    minute: '2-digit'
-                                  })}
-                                </span>
-                              </div>
-                            ) : (
-                              <div><span className="text-slate-600 font-bold block sm:inline">Active:</span> <span className="text-slate-500 italic">Never signed in</span></div>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-5 py-4">
-                          <div className="space-y-1 text-left">
-                            <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[9px] uppercase font-bold font-mono border ${
-                              isBlockedStatus
-                                ? 'bg-rose-950/80 text-rose-450 border-rose-900/40'
-                                : 'bg-emerald-950/80 text-emerald-400 border-emerald-900/40'
-                            }`}>
-                              <span className={`w-1.5 h-1.5 rounded-full ${isBlockedStatus ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'}`} />
-                              {isBlockedStatus ? 'BLOCKED' : 'ACTIVE'}
-                            </span>
-                            
-                            <div className="pt-0.5">
-                              {item.isApproved ? (
-                                <span className="text-[8px] text-emerald-400 font-black bg-emerald-950/45 border border-emerald-550/25 px-1.5 py-0.5 rounded font-mono block w-max uppercase">
-                                  ✓ APPROVED
-                                </span>
-                              ) : (
-                                <span className="text-[8.5px] text-amber-400 font-black bg-amber-950/45 border border-amber-550/25 px-1.5 py-0.5 rounded font-mono block w-max animate-pulse uppercase">
-                                  ⏳ PENDING GATE
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-                        <td className="px-5 py-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5 font-sans flex-wrap">
-                            {item.type === 'merchant' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const tenant = tenants.find(t => t.id === item.rawId);
-                                    if (tenant) handleOpenTimeModal(tenant);
-                                  }}
-                                  className="px-2.5 py-1.5 bg-amber-950/60 hover:bg-amber-900/80 border border-amber-500/40 text-amber-300 rounded-lg text-[10px] font-bold uppercase transition flex items-center gap-1 cursor-pointer shrink-0"
-                                  title="Manage Access Expiry Time & Operating Hours for this tenant"
-                                >
-                                  <Timer className="w-3 h-3 text-amber-400" />
-                                  ⏱️ Validity
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const tenant = tenants.find(t => t.id === item.rawId);
-                                    if (tenant) handleQuickResetPassword(tenant);
-                                  }}
-                                  className="px-2.5 py-1.5 bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-700/50 text-indigo-300 rounded-lg text-[10px] font-bold uppercase transition flex items-center gap-1 cursor-pointer shrink-0"
-                                  title="View / Reset Password for this user"
-                                >
-                                  <Key className="w-3 h-3 text-indigo-400" />
-                                  🔑 Password
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const tenant = tenants.find(t => t.id === item.rawId);
-                                    if (tenant) handleToggleRoleQuick(tenant);
-                                  }}
-                                  disabled={isSelf}
-                                  className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold uppercase border transition flex items-center gap-1 shrink-0 ${
-                                    isSelf
-                                      ? 'opacity-40 cursor-not-allowed bg-slate-900 border-slate-800 text-slate-600'
-                                      : 'bg-slate-900 hover:bg-slate-850 text-slate-200 border-slate-800 hover:border-amber-500/50 cursor-pointer'
-                                  }`}
-                                  title="Toggle Role (Admin / Standard User)"
-                                >
-                                  <Crown className="w-3 h-3 text-amber-400" />
-                                  {item.role === 'admin' ? 'Demote' : 'Promote'}
-                                </button>
-                              </>
-                            )}
-
-                            {!item.isApproved && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (item.type === 'merchant') {
-                                    const tenant = tenants.find(t => t.id === item.rawId);
-                                    if (tenant) handleApproveTenantQuick(tenant);
-                                  } else {
-                                    handleToggleCustomerApprovalGlobal(item.rawId);
-                                  }
-                                }}
-                                className="px-3 py-1.5 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-500 hover:to-emerald-600 text-white font-black rounded-lg text-[10px] uppercase tracking-wider transition-all cursor-pointer shadow-md flex items-center gap-1 shrink-0 animate-pulse"
-                                title="Approve registration and grant platform access"
-                              >
-                                <CheckCircle2 className="w-3 h-3" />
-                                ✓ Approve
-                              </button>
-                            )}
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isSelf) return;
-                                if (item.type === 'merchant') {
-                                  handleToggleTenantBlockGlobal(item.rawId);
-                                } else {
-                                  handleToggleCustomerBlockGlobal(item.rawId);
-                                }
-                              }}
-                              disabled={isSelf}
-                              className={`px-3 py-1.5 text-[10px] font-black uppercase rounded-lg border transition shrink-0 ${
-                                isSelf
-                                  ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed'
-                                  : isBlockedStatus
-                                  ? 'bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border-emerald-900 hover:text-white cursor-pointer shadow-lg shadow-emerald-950/10'
-                                  : 'bg-rose-950 hover:bg-rose-900 text-rose-300 border-rose-900 hover:text-white cursor-pointer shadow-lg shadow-rose-950/10'
-                              }`}
-                              title={isBlockedStatus ? "Unblock / Restore user access" : "Block / Deactivate user access immediately"}
-                            >
-                               {isSelf ? 'ROOT IMMUNE' : isBlockedStatus ? '✓ UNBLOCK' : '🚫 BLOCK'}
-                            </button>
-
-                            {item.type === 'merchant' && !isSelf && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const tenant = tenants.find(t => t.id === item.rawId);
-                                  if (tenant) handleRejectTenantQuick(tenant);
-                                }}
-                                className="p-1.5 bg-rose-950/40 hover:bg-rose-900/80 border border-rose-900/40 text-rose-300 rounded-lg transition cursor-pointer shrink-0"
-                                title="Permanently delete user account and associated tables"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
         </div>
       ) : activeTab === 'businesses' ? (
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-850">
+          <div className="flex flex-col sm:flex-row gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-800">
             {/* Search */}
             <div className="relative flex-1">
               <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
@@ -2793,17 +3687,21 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             <div className="flex items-center gap-2">
               <Filter className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <div className="flex rounded-lg overflow-hidden border border-slate-800 bg-slate-950 p-0.5">
-                {(['all', 'active', 'deactivated', 'expired'] as const).map((filter) => (
+                {(['all', 'online', 'active', 'deactivated', 'expired'] as const).map((filter) => (
                   <button
                     key={filter}
                     onClick={() => setStatusFilter(filter)}
                     className={`px-2.5 py-1 text-[10px] font-bold uppercase rounded transition-all cursor-pointer ${
                       statusFilter === filter 
-                        ? 'bg-slate-800 text-white' 
+                        ? filter === 'online'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-800 text-white' 
+                        : filter === 'online' && liveTenantsOnlineCount > 0
+                        ? 'text-emerald-300 hover:text-white'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    {filter}
+                    {filter === 'online' ? `🟢 Online (${liveTenantsOnlineCount})` : filter}
                   </button>
                 ))}
               </div>
@@ -2811,10 +3709,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </div>
 
           {/* Responsive Database Table */}
-          <div className="overflow-x-auto rounded-xl border border-slate-850 bg-slate-900/20">
+          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/20">
             <table className="w-full border-collapse text-left text-xs text-slate-300">
               <thead>
-                <tr className="border-b border-slate-850 bg-slate-900/60 uppercase text-[10px] tracking-wider text-slate-400 font-bold">
+                <tr className="border-b border-slate-800 bg-slate-900/60 uppercase text-[10px] tracking-wider text-slate-400 font-bold">
                   <th className="px-5 py-3.5">Company & Email Address</th>
                   <th className="px-5 py-3.5">Registered / Last Login</th>
                   <th className="px-5 py-3.5">System Role</th>
@@ -2824,7 +3722,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   <th className="px-5 py-3.5 text-right">Master Authority Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-850/80">
+              <tbody className="divide-y divide-slate-800/80">
                 {filtered.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="px-5 py-10 text-center text-slate-500 italic">
@@ -2833,9 +3731,24 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   </tr>
                 ) : (
                   filtered.map((tenant) => {
-                    const isDeactivated = tenant.isActive === false;
-                    const isExpired = tenant.subscriptionStatus === 'expired';
-                    
+                    const isSuspendedNow = !!(
+                      tenant.tempSuspendedUntil &&
+                      (tenant.tempSuspendedUntil.includes('T')
+                        ? new Date(tenant.tempSuspendedUntil).getTime()
+                        : new Date(tenant.tempSuspendedUntil + 'T23:59:59').getTime()) > Date.now()
+                    );
+                    const isDeactivated = tenant.isActive === false || isSuspendedNow;
+                    const isExpired = isTenantAccessExpired(tenant);
+                    const durationInfo = formatAccessDurationInfo({
+                      role: tenant.role,
+                      isGuestPass: tenant.isGuestPass,
+                      guestExpiresAt: tenant.guestExpiresAt,
+                      subscriptionExpiry: tenant.subscriptionExpiry,
+                      subscriptionStatus: tenant.subscriptionStatus,
+                      allowedHoursStart: tenant.allowedHoursStart,
+                      allowedHoursEnd: tenant.allowedHoursEnd,
+                      tempSuspendedUntil: tenant.tempSuspendedUntil,
+                    });
                     const isOnline = activeSessions.some(sess => sess.userId === tenant.id);
 
                     return (
@@ -2844,7 +3757,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           <div className="flex items-center gap-3">
                             <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-xs shrink-0 ${
                               isOnline
-                                ? 'bg-emerald-955/55 text-emerald-400 border border-emerald-500/25 animate-pulse font-mono'
+                                ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-500/25 animate-pulse font-mono'
                                 : isDeactivated
                                 ? 'bg-slate-800 text-slate-500'
                                 : 'bg-indigo-950/50 text-indigo-400 border border-indigo-900/30 font-mono'
@@ -2868,7 +3781,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                   </span>
                                 )}
                                 {isOnline && (
-                                  <span className="bg-emerald-955 text-emerald-400 text-[8px] font-extrabold uppercase px-1.5 py-0.5 rounded border border-emerald-555/25 tracking-wider flex items-center gap-1 shrink-0 animate-pulse font-mono">
+                                  <span className="bg-emerald-950 text-emerald-400 text-[8px] font-extrabold uppercase px-1.5 py-0.5 rounded border border-emerald-500/25 tracking-wider flex items-center gap-1 shrink-0 animate-pulse font-mono">
                                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                                     ONLINE NOW
                                   </span>
@@ -2918,7 +3831,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
                               <div className="text-slate-500 text-[9px] font-mono mt-0.5 flex items-center gap-1">
                                 <span>Tenant ID:</span>
-                                <span className="bg-slate-950 px-1 py-0.2 rounded text-[8.5px] border border-slate-850/60 select-all font-bold text-indigo-400">
+                                <span className="bg-slate-950 px-1 py-0.2 rounded text-[8.5px] border border-slate-800/60 select-all font-bold text-indigo-400">
                                   {tenant.id}
                                 </span>
                               </div>
@@ -2947,8 +3860,8 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                         <td className="px-5 py-4">
                           <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] uppercase font-bold tracking-wide ${
                             tenant.role === 'admin' 
-                              ? 'bg-amber-955/50 text-amber-400 border border-amber-900/30' 
-                              : 'bg-slate-950 text-slate-400 border border-slate-850'
+                              ? 'bg-amber-950/50 text-amber-400 border border-amber-900/30' 
+                              : 'bg-slate-950 text-slate-400 border border-slate-800'
                           }`}>
                             {tenant.role || 'user'}
                           </span>
@@ -2965,62 +3878,116 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                               Pndg Approve
                             </button>
                           ) : (
-                            <span className="bg-emerald-950/40 text-emerald-400 border border-emerald-555/15 px-2 py-0.5 rounded-full font-bold uppercase text-[9.5px]">
+                            <span className="bg-emerald-950/40 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full font-bold uppercase text-[9.5px]">
                               Approved
                             </span>
                           )}
                         </td>
                         <td className="px-5 py-4">
-                          <button 
-                            type="button"
-                            onClick={() => tenant.id !== currentUser.id && toggleActivationQuick(tenant)}
-                            disabled={tenant.id === currentUser.id}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase transition ${
-                              isDeactivated 
-                                ? 'bg-rose-950 hover:bg-rose-900 text-rose-300 border border-rose-900/40 cursor-pointer' 
-                                : 'bg-emerald-955 text-emerald-300 border border-emerald-900/40 hover:bg-emerald-900 cursor-pointer'
-                            } disabled:opacity-50 disabled:cursor-not-allowed`}
-                          >
-                            {isDeactivated ? (
-                              <>
-                                <UserX className="w-3 h-3 text-rose-450" />
-                                Blocked
-                              </>
-                            ) : (
-                              <>
-                                <UserCheck className="w-3 h-3 text-emerald-450" />
-                                Active
-                              </>
-                            )}
-                          </button>
-                        </td>
-                        <td className="px-5 py-4">
-                          <div className="space-y-1">
-                            <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] uppercase font-bold tracking-wide ${
-                              isExpired 
-                                ? 'bg-rose-955 text-rose-455' 
-                                : tenant.subscriptionStatus === 'inactive'
-                                ? 'bg-slate-950 text-slate-500'
-                                : 'bg-emerald-950/50 text-emerald-400 border border-emerald-900/25'
-                            }`}>
-                              {tenant.subscriptionStatus || 'active'}
-                            </span>
-                            <div className="font-mono text-[9px] text-slate-500 flex items-center gap-1">
-                              <Calendar className="w-3 h-3" />
-                              <span>{tenant.subscriptionExpiry || 'No License Bound'}</span>
+                          <div className="space-y-1.5">
+                            <button 
+                              type="button"
+                              onClick={() => tenant.id !== currentUser.id && toggleActivationQuick(tenant)}
+                              disabled={tenant.id === currentUser.id}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase transition ${
+                                isDeactivated 
+                                  ? 'bg-rose-950 hover:bg-rose-900 text-rose-300 border border-rose-900/40 cursor-pointer' 
+                                  : 'bg-emerald-950 text-emerald-300 border border-emerald-900/40 hover:bg-emerald-900 cursor-pointer'
+                              } disabled:opacity-50 disabled:cursor-not-allowed`}
+                            >
+                              {isDeactivated ? (
+                                <>
+                                  <UserX className="w-3 h-3 text-rose-400" />
+                                  Blocked
+                                </>
+                              ) : (
+                                <>
+                                  <UserCheck className="w-3 h-3 text-emerald-400" />
+                                  Enabled
+                                </>
+                              )}
+                            </button>
+                            <div className="text-[9.5px] font-mono">
+                              {isOnline ? (
+                                <span className="text-emerald-300 font-bold flex items-center gap-1">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                  Using App ({liveSessionByUserId.get(tenant.id)?.activeModule || 'Dashboard'})
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">⚪ Offline</span>
+                              )}
                             </div>
                           </div>
                         </td>
+                        <td className="px-5 py-4">
+                          <div className="space-y-1.5">
+                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] uppercase font-bold tracking-wide border ${
+                              durationInfo.tone === 'expired'
+                                ? 'bg-rose-950/80 text-rose-300 border-rose-500/40'
+                                : durationInfo.tone === 'warning'
+                                ? 'bg-amber-950/80 text-amber-300 border-amber-500/40'
+                                : durationInfo.tone === 'permanent'
+                                ? 'bg-indigo-950/80 text-indigo-200 border-indigo-500/40'
+                                : 'bg-emerald-950/50 text-emerald-300 border-emerald-900/40'
+                            }`}>
+                              {durationInfo.label}
+                            </span>
+                            <div className="font-mono text-[10px] text-slate-400 flex items-center gap-1">
+                              <Calendar className="w-3 h-3 shrink-0" />
+                              <span>{durationInfo.subtext}</span>
+                            </div>
+                            {tenant.id !== currentUser.id && tenant.role !== 'admin' && (
+                              <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleInlineQuickExtend('merchant', tenant.id, '30d')}
+                                  className={`px-2 py-0.5 rounded text-[9.5px] font-extrabold font-mono border transition cursor-pointer ${
+                                    isExpired
+                                      ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400/50 text-white shadow-sm animate-pulse'
+                                      : 'bg-emerald-950/60 hover:bg-emerald-900 border-emerald-500/35 text-emerald-300'
+                                  }`}
+                                  title={isExpired ? 'Renew expired license for +30 Days' : 'Renew / extend expiry by +30 Days'}
+                                >
+                                  🔄 {isExpired ? 'Renew +30d' : '+30d'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleInlineQuickExtend('merchant', tenant.id, '7d')}
+                                  className="px-1.5 py-0.5 rounded text-[9.5px] font-bold font-mono bg-amber-950/60 hover:bg-amber-900 border border-amber-500/35 text-amber-200 transition cursor-pointer"
+                                  title="Quick extend by +7 Days"
+                                >
+                                  +7d
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleInlineQuickExtend('merchant', tenant.id, '365d')}
+                                  className="px-1.5 py-0.5 rounded text-[9.5px] font-bold font-mono bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-500/35 text-indigo-300 transition cursor-pointer"
+                                  title="Renew / extend by +1 Year"
+                                >
+                                  +1y
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenTimeModal(tenant)}
+                                  className="px-2 py-0.5 rounded text-[9.5px] font-bold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 transition cursor-pointer"
+                                  title="Set custom renewal expiry date or permanent access"
+                                >
+                                  📅 Set Expiry
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </td>
                         <td className="px-5 py-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
                             <button
                               type="button"
                               onClick={() => handleOpenTimeModal(tenant)}
                               className="px-2.5 py-1 bg-amber-950/70 hover:bg-amber-900 border border-amber-500/40 text-amber-300 rounded-lg text-[10.5px] font-bold uppercase transition flex items-center gap-1 cursor-pointer"
-                              title="Manage Access Expiry Time & Operating Hours for this tenant"
+                              title="Renew expiry, change duration, or configure operating hours for this tenant"
                             >
                               <Timer className="w-3.5 h-3.5 text-amber-400" />
-                              ⏱️ Time / Validity
+                              Renew / Time
                             </button>
                             {tenant.isGuestPass && (
                               <button
@@ -3047,7 +4014,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                             <button
                               type="button"
                               onClick={() => handleOpenEdit(tenant)}
-                              className="p-1 px-2 bg-slate-850 hover:bg-slate-800 hover:text-white border border-slate-800 hover:border-slate-700 rounded-lg text-slate-300 cursor-pointer text-[11px] font-semibold flex items-center gap-1 transition"
+                              className="p-1 px-2 bg-slate-800 hover:bg-slate-800 hover:text-white border border-slate-800 hover:border-slate-700 rounded-lg text-slate-300 cursor-pointer text-[11px] font-semibold flex items-center gap-1 transition"
                             >
                               <Edit3 className="w-3 h-3" />
                               Edit
@@ -3056,10 +4023,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                               <button
                                 type="button"
                                 onClick={() => handleDeleteTenantQuick(tenant)}
-                                className="p-1 px-2 bg-rose-955 border border-rose-900/40 text-rose-300 hover:text-white hover:bg-rose-900 rounded-lg cursor-pointer text-[11px] font-semibold flex items-center gap-1 transition"
+                                className="p-1 px-2 bg-rose-950 border border-rose-900/40 text-rose-300 hover:text-white hover:bg-rose-900 rounded-lg cursor-pointer text-[11px] font-semibold flex items-center gap-1 transition"
                                 title="Permanently delete account"
                               >
-                                <Trash2 className="w-3.5 h-3.5 text-rose-450 hover:text-rose-222" />
+                                <Trash2 className="w-3.5 h-3.5 text-rose-400 hover:text-rose-200" />
                                 Delete
                               </button>
                             )}
@@ -3076,7 +4043,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       ) : activeTab === 'customers' ? (
         /* Global Customer Directory & Access Control Gateway */
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-850">
+          <div className="flex flex-col sm:flex-row gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-800">
             {/* Search */}
             <div className="relative flex-1">
               <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
@@ -3101,10 +4068,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             </button>
           </div>
 
-          <div className="overflow-x-auto rounded-xl border border-slate-850 bg-slate-900/20">
+          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/20">
             <table className="w-full border-collapse text-left text-xs text-slate-300 font-sans">
               <thead>
-                <tr className="border-b border-slate-850 bg-slate-900/60 uppercase text-[10px] tracking-wider text-slate-400 font-bold">
+                <tr className="border-b border-slate-800 bg-slate-900/60 uppercase text-[10px] tracking-wider text-slate-400 font-bold">
                   <th className="px-5 py-3.5">Customer Name & ID</th>
                   <th className="px-5 py-3.5">Contact Detail</th>
                   <th className="px-5 py-3.5">Associated Store / Business</th>
@@ -3113,39 +4080,31 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   <th className="px-5 py-3.5 text-right">Access Management Control</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-850/80">
-                {customers.filter(c => {
-                  try {
-                    const term = searchQuery.toLowerCase();
-                    const tenantName = (tenants.find(t => t.id === c.tenantId)?.companyName || '').toLowerCase();
-                    return c.name.toLowerCase().includes(term) ||
-                           c.email.toLowerCase().includes(term) ||
-                           (c.phone || '').includes(term) ||
-                           (c.id || '').toLowerCase().includes(term) ||
-                           tenantName.includes(term);
-                  } catch (e) {
-                    return true;
-                  }
-                }).length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-5 py-10 text-center text-slate-500 italic">
-                      No matching registered customer accounts located. / کوئی رجسٹرڈ گاہک نہیں ملا۔
-                    </td>
-                  </tr>
-                ) : (
-                  customers.filter(c => {
+              <tbody className="divide-y divide-slate-800/80">
+                {(() => {
+                  const term = searchQuery.toLowerCase();
+                  const filteredCustomers = customers.filter(c => {
                     try {
-                      const term = searchQuery.toLowerCase();
                       const tenantName = (tenants.find(t => t.id === c.tenantId)?.companyName || '').toLowerCase();
-                      return c.name.toLowerCase().includes(term) ||
-                             c.email.toLowerCase().includes(term) ||
+                      return (c.name || '').toLowerCase().includes(term) ||
+                             (c.email || '').toLowerCase().includes(term) ||
                              (c.phone || '').includes(term) ||
                              (c.id || '').toLowerCase().includes(term) ||
                              tenantName.includes(term);
-                    } catch (e) {
+                    } catch {
                       return true;
                     }
-                  }).map((c) => {
+                  });
+                  if (filteredCustomers.length === 0) {
+                    return (
+                      <tr>
+                        <td colSpan={6} className="px-5 py-10 text-center text-slate-500 italic">
+                          No matching registered customer accounts located. / کوئی رجسٹرڈ گاہک نہیں ملا۔
+                        </td>
+                      </tr>
+                    );
+                  }
+                  return filteredCustomers.map((c) => {
                     const linkedTenant = tenants.find(t => t.id === c.tenantId);
                     const businessName = linkedTenant ? linkedTenant.companyName : "Unknown Merchant / نامعلوم کاروبار";
                     const isBlocked = c.isBlocked === true;
@@ -3154,7 +4113,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                       <tr key={c.id} className="hover:bg-slate-900/30 transition-colors">
                         <td className="px-5 py-4">
                           <div className="flex items-center gap-3">
-                            <div className="w-8 h-8 rounded-lg bg-sky-950/40 text-sky-450 border border-sky-900/30 font-bold flex items-center justify-center text-[10px] font-mono">
+                            <div className="w-8 h-8 rounded-lg bg-sky-950/40 text-sky-400 border border-sky-900/30 font-bold flex items-center justify-center text-[10px] font-mono">
                               {c.name.substring(0, 2).toUpperCase()}
                             </div>
                             <div>
@@ -3185,19 +4144,19 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           <div className="space-y-1">
                             <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[9px] uppercase font-bold font-mono border ${
                               isBlocked
-                                ? 'bg-rose-950/35 text-rose-350 border-rose-900/40'
-                                : 'bg-emerald-950/35 text-emerald-350 border-emerald-900/40'
+                                ? 'bg-rose-950/35 text-rose-300 border-rose-900/40'
+                                : 'bg-emerald-950/35 text-emerald-300 border-emerald-900/40'
                             }`}>
                               <span className={`w-1.5 h-1.5 rounded-full ${isBlocked ? 'bg-rose-500' : 'bg-emerald-500 animate-pulse'}`} />
                               {isBlocked ? 'BLOCKED (بلاک ہے)' : 'ACTIVE ALLOWED (فعال)'}
                             </span>
                             <div className="pt-0.5">
                               {c.isApproved !== false ? (
-                                <span className="text-[8.5px] text-emerald-450 font-black bg-emerald-950/30 border border-emerald-900/25 px-1.5 py-0.5 rounded font-mono uppercase block w-max">
+                                <span className="text-[8.5px] text-emerald-400 font-black bg-emerald-950/30 border border-emerald-900/25 px-1.5 py-0.5 rounded font-mono uppercase block w-max">
                                   ✓ APPROVED (منظور شدہ)
                                 </span>
                               ) : (
-                                <span className="text-[8.5px] text-amber-450 font-black bg-amber-950/30 border border-amber-900/25 px-1.5 py-0.5 rounded font-mono uppercase block w-max animate-pulse">
+                                <span className="text-[8.5px] text-amber-400 font-black bg-amber-950/30 border border-amber-900/25 px-1.5 py-0.5 rounded font-mono uppercase block w-max animate-pulse">
                                   ⏳ PENDING GATE (منظوری کا انتظار)
                                 </span>
                               )}
@@ -3205,7 +4164,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           </div>
                         </td>
                         <td className="px-5 py-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
                             {c.isApproved === false && (
                               <button
                                 type="button"
@@ -3217,6 +4176,15 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                             )}
                             <button
                               type="button"
+                              onClick={() => handleOpenCustomerTimeModal(c)}
+                              className="px-2.5 py-1.5 bg-amber-950/70 hover:bg-amber-900 border border-amber-500/40 text-amber-300 rounded-lg text-[10px] font-bold uppercase transition flex items-center gap-1 cursor-pointer shrink-0"
+                              title="Manage customer access duration and expiry"
+                            >
+                              <Timer className="w-3.5 h-3.5 text-amber-400" />
+                              Time
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleToggleCustomerBlockGlobal(c.id)}
                               className={`px-3 py-1.5 text-[10px] font-bold uppercase rounded-lg border transition cursor-pointer font-sans shrink-0 ${
                                 isBlocked
@@ -3226,12 +4194,20 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                             >
                               {isBlocked ? '✓ ALLOW (بحال کریں)' : '🚫 BLOCK (بلاک کریں)'}
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRejectCustomerQuick(c.id)}
+                              className="p-1.5 bg-rose-950/40 hover:bg-rose-900/80 border border-rose-900/40 text-rose-300 rounded-lg transition cursor-pointer shrink-0"
+                              title="Delete customer permanently"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </td>
                       </tr>
                     );
-                  })
-                )}
+                  });
+                })()}
               </tbody>
             </table>
           </div>
@@ -3239,7 +4215,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       ) : activeTab === 'accessLogs' ? (
         /* Access Management & Live Logs Tab */
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-850">
+          <div className="flex flex-col sm:flex-row gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-800">
             {/* Search */}
             <div className="relative flex-1">
               <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
@@ -3268,7 +4244,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               <button
                 type="button"
                 onClick={handleClearAccessLogs}
-                className="px-3.5 py-2 bg-rose-950/30 hover:bg-rose-900 text-rose-350 hover:text-white border border-rose-900/40 rounded-lg font-bold text-xs flex items-center gap-1.5 transition cursor-pointer font-mono"
+                className="px-3.5 py-2 bg-rose-950/30 hover:bg-rose-900 text-rose-300 hover:text-white border border-rose-900/40 rounded-lg font-bold text-xs flex items-center gap-1.5 transition cursor-pointer font-mono"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Clear History / صاف کریں
@@ -3277,10 +4253,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </div>
 
           {/* Access Logs Table */}
-          <div className="overflow-x-auto rounded-xl border border-slate-850 bg-slate-900/20">
+          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/20">
             <table className="w-full border-collapse text-left text-xs text-slate-300">
               <thead>
-                <tr className="border-b border-slate-850 bg-slate-900/60 uppercase text-[10px] tracking-wider text-slate-400 font-bold font-mono">
+                <tr className="border-b border-slate-800 bg-slate-900/60 uppercase text-[10px] tracking-wider text-slate-400 font-bold font-mono">
                   <th className="px-5 py-3.5">Capture / Log-in Time</th>
                   <th className="px-5 py-3.5">User Identity & Tenant ID</th>
                   <th className="px-5 py-3.5">Contact / Email</th>
@@ -3290,27 +4266,11 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   <th className="px-5 py-3.5 text-right">Instant Gate Lockdown</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-850/80">
-                {accessLogs.filter(log => {
-                  try {
-                    const term = searchQuery.toLowerCase();
-                    return log.name.toLowerCase().includes(term) ||
-                           log.email.toLowerCase().includes(term) ||
-                           log.action.toLowerCase().includes(term) ||
-                           log.type.toLowerCase().includes(term);
-                  } catch (e) {
-                    return true;
-                  }
-                }).length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-5 py-10 text-center text-slate-500 italic">
-                      No matching live access footprints captured.
-                    </td>
-                  </tr>
-                ) : (
-                  accessLogs.filter(log => {
+              <tbody className="divide-y divide-slate-800/80">
+                {(() => {
+                  const term = searchQuery.toLowerCase();
+                  const filteredLogs = accessLogs.filter(log => {
                     try {
-                      const term = searchQuery.toLowerCase();
                       return log.name.toLowerCase().includes(term) ||
                              log.email.toLowerCase().includes(term) ||
                              log.action.toLowerCase().includes(term) ||
@@ -3318,19 +4278,45 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                     } catch (e) {
                       return true;
                     }
-                  }).map((log) => {
+                  });
+                  if (filteredLogs.length === 0) {
+                    return (
+                      <tr>
+                        <td colSpan={7} className="px-5 py-10 text-center text-slate-500 italic">
+                          No matching live access footprints captured.
+                        </td>
+                      </tr>
+                    );
+                  }
+                  const allCusts = getCustomersGlobal();
+                  return filteredLogs.map((log) => {
                     // Check live blocked state context
                     let isBlocked = false;
                     let displayTenantId = 'N/A';
+                    let resolvedTargetId = log.targetId;
+                    let targetExists = false;
                     
                     if (log.type === 'merchant') {
                       const matchedTenant = tenants.find(t => t.id === log.targetId || t.email.toLowerCase() === log.email.toLowerCase());
-                      isBlocked = matchedTenant ? (matchedTenant.isActive === false) : false;
+                      if (matchedTenant) {
+                        targetExists = true;
+                        resolvedTargetId = matchedTenant.id;
+                        const isSuspendedNow = !!(
+                          matchedTenant.tempSuspendedUntil &&
+                          (matchedTenant.tempSuspendedUntil.includes('T')
+                            ? new Date(matchedTenant.tempSuspendedUntil).getTime()
+                            : new Date(matchedTenant.tempSuspendedUntil + 'T23:59:59').getTime()) > Date.now()
+                        );
+                        isBlocked = matchedTenant.isActive === false || isSuspendedNow;
+                      }
                       displayTenantId = matchedTenant ? matchedTenant.id : log.targetId;
                     } else if (log.type === 'customer') {
-                      const allCusts = getCustomersGlobal();
                       const matchedCustomer = allCusts.find(c => c.id === log.targetId || c.email.toLowerCase() === log.email.toLowerCase());
-                      isBlocked = matchedCustomer ? (matchedCustomer.isBlocked === true) : false;
+                      if (matchedCustomer) {
+                        targetExists = true;
+                        resolvedTargetId = matchedCustomer.id;
+                        isBlocked = matchedCustomer.isBlocked === true;
+                      }
                       displayTenantId = matchedCustomer ? matchedCustomer.tenantId : 'Unregistered';
                     }
 
@@ -3348,7 +4334,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           </div>
                           <div className="flex flex-col gap-0.5 mt-1">
                             <span className="text-slate-500 text-[9px] uppercase tracking-wider font-semibold font-mono">User ID: #{log.targetId}</span>
-                            <span className="text-indigo-450 text-[10px] uppercase tracking-wider font-extrabold font-mono text-indigo-300">Tenant ID: {displayTenantId}</span>
+                            <span className="text-indigo-300 text-[10px] uppercase tracking-wider font-extrabold font-mono">Tenant ID: {displayTenantId}</span>
                           </div>
                         </td>
                         <td className="px-5 py-4 font-mono text-[11px] text-slate-300 select-all">
@@ -3358,7 +4344,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[10px] uppercase font-bold tracking-wide border ${
                             log.type === 'merchant'
                               ? 'bg-indigo-950/50 text-indigo-300 border-indigo-900/30'
-                              : 'bg-emerald-950/50 text-emerald-350 border-emerald-950/40'
+                              : 'bg-emerald-950/50 text-emerald-300 border-emerald-950/40'
                           }`}>
                             {log.type === 'merchant' ? '💼 Merchant' : '👤 Customer Partner'}
                           </span>
@@ -3369,7 +4355,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                         <td className="px-5 py-4">
                           <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] uppercase font-black font-mono border ${
                             isBlocked
-                              ? 'bg-rose-950/80 text-rose-450 border-rose-900/40'
+                              ? 'bg-rose-950/80 text-rose-400 border-rose-900/40'
                               : 'bg-emerald-950/80 text-emerald-400 border-emerald-900/40'
                           }`}>
                             <span className={`w-1.5 h-1.5 rounded-full ${isBlocked ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'}`} />
@@ -3380,79 +4366,107 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           {log.type === 'merchant' ? (
                             <button
                               type="button"
-                              onClick={() => log.targetId !== currentUser.id && handleToggleTenantBlockGlobal(log.targetId)}
-                              disabled={log.targetId === currentUser.id}
+                              onClick={() => targetExists && resolvedTargetId !== currentUser.id && handleToggleTenantBlockGlobal(resolvedTargetId)}
+                              disabled={!targetExists || resolvedTargetId === currentUser.id}
                               className={`px-3 py-1.5 text-[10.5px] font-extrabold uppercase rounded-lg border transition ${
                                 isBlocked
                                   ? 'bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border-emerald-900/40 cursor-pointer'
-                                  : 'bg-rose-950 hover:bg-rose-905 text-rose-300 border-rose-900/45 cursor-pointer'
+                                  : 'bg-rose-950 hover:bg-rose-900 text-rose-300 border-rose-900/45 cursor-pointer'
                               } disabled:opacity-40 disabled:cursor-not-allowed`}
                             >
-                              {isBlocked ? '✓ Allow Entry' : '🚫 Block'}
+                              {!targetExists ? 'Removed' : isBlocked ? '✓ Allow Entry' : '🚫 Block'}
                             </button>
                           ) : (
                             <button
                               type="button"
-                              onClick={() => handleToggleCustomerBlockGlobal(log.targetId)}
+                              disabled={!targetExists}
+                              onClick={() => targetExists && handleToggleCustomerBlockGlobal(resolvedTargetId)}
                               className={`px-3 py-1.5 text-[10.5px] font-extrabold uppercase rounded-lg border transition ${
                                 isBlocked
                                   ? 'bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border-emerald-900/40 cursor-pointer'
-                                  : 'bg-rose-950 hover:bg-rose-905 text-rose-300 border-rose-900/45 cursor-pointer'
-                              }`}
+                                  : 'bg-rose-950 hover:bg-rose-900 text-rose-300 border-rose-900/45 cursor-pointer'
+                              } disabled:opacity-40 disabled:cursor-not-allowed`}
                             >
-                              {isBlocked ? '✓ Allow Entry' : '🚫 Block'}
+                              {!targetExists ? 'Removed' : isBlocked ? '✓ Allow Entry' : '🚫 Block'}
                             </button>
                           )}
                         </td>
                       </tr>
                     );
-                  })
-                )}
+                  });
+                })()}
               </tbody>
             </table>
           </div>
         </div>
-      ) : activeTab === 'chats' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 h-[620px] animate-fadeIn">
-          {/* Thread List Column */}
-          <div className="col-span-1 bg-slate-900 border border-slate-850 rounded-2xl flex flex-col overflow-hidden">
-            <div className="p-4 border-b border-slate-850 bg-slate-905 flex items-center justify-between">
-              <h4 className="font-extrabold text-xs uppercase text-slate-300 flex items-center gap-1.5 leading-none">
-                <MessageSquare className="w-3.5 h-3.5 text-indigo-400" /> Active Chats
-              </h4>
-              <span className="text-[9px] font-mono text-indigo-400 font-bold px-2 py-0.5 bg-indigo-950 rounded border border-indigo-900/30">
-                Support Desk
-              </span>
-            </div>
-            
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-850">
-              {(Array.from(new Set(getSupportChats().flatMap(m => [m.senderEmail, m.receiverEmail]))) as string[])
-                .filter((email: string) => email !== 'irfanksaeed@gmail.com')
-                .length === 0 ? (
-                <div className="p-10 text-center text-xs text-slate-500 italic">
-                  No registered active threads yet.
-                </div>
-              ) : (
-                (Array.from(new Set(getSupportChats().flatMap(m => [m.senderEmail, m.receiverEmail]))) as string[])
-                  .filter((email: string) => email !== 'irfanksaeed@gmail.com')
-                  .map((email: string) => {
-                    const companyName = getTenants().find(t => t.email.toLowerCase() === email.toLowerCase())?.companyName || "Vendor Merchant";
-                    const isBanned = getTenants().find(t => t.email.toLowerCase() === email.toLowerCase())?.isActive === false;
-                    const messages = getSupportChats().filter(m => m.senderEmail === email || m.receiverEmail === email);
+      ) : activeTab === 'chats' ? (() => {
+        const participantMap = new Map<string, string>();
+        supportChats.forEach(m => {
+          [m.senderEmail, m.receiverEmail].forEach(raw => {
+            const cleaned = (raw || '').trim();
+            const lower = cleaned.toLowerCase();
+            if (cleaned && !isAdminInboxEmail(lower) && !participantMap.has(lower)) {
+              participantMap.set(lower, cleaned);
+            }
+          });
+        });
+        const chatParticipants = Array.from(participantMap.values());
+        const selectedLower = selectedChatUserEmail ? selectedChatUserEmail.trim().toLowerCase() : null;
+        const selectedTenantMatch = selectedLower
+          ? tenants.find(t => t.email.trim().toLowerCase() === selectedLower)
+          : undefined;
+        const activeThreadMessages = selectedLower
+          ? supportChats.filter(m => {
+              const s = (m.senderEmail || '').trim().toLowerCase();
+              const r = (m.receiverEmail || '').trim().toLowerCase();
+              return (s === selectedLower && isAdminInboxEmail(r)) || (isAdminInboxEmail(s) && r === selectedLower);
+            })
+          : [];
+
+        return (
+          <div dir={isSupportRtl ? 'rtl' : 'ltr'} className="grid grid-cols-1 lg:grid-cols-3 gap-5 min-h-[520px] lg:h-[620px] animate-fadeIn">
+            {/* Thread List Column */}
+            <div className="col-span-1 bg-slate-900 border border-slate-800 rounded-2xl flex flex-col overflow-hidden max-h-[240px] lg:max-h-none">
+              <div className="p-4 border-b border-slate-800 bg-slate-950 flex items-center justify-between">
+                <h4 className="font-extrabold text-xs uppercase text-slate-300 flex items-center gap-1.5 leading-none">
+                  <MessageSquare className="w-3.5 h-3.5 text-indigo-400" /> {adminSupportTxt.activeChats(chatParticipants.length)}
+                </h4>
+                <span className="text-[9px] font-mono text-indigo-400 font-bold px-2 py-0.5 bg-indigo-950 rounded border border-indigo-900/30">
+                  {adminSupportTxt.tabLabel}
+                </span>
+              </div>
+              
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-800">
+                {chatParticipants.length === 0 ? (
+                  <div className="p-10 text-center text-xs text-slate-500 italic">
+                    {adminSupportTxt.noThreads}
+                  </div>
+                ) : (
+                  chatParticipants.map((email: string) => {
+                    const emailLower = email.toLowerCase();
+                    const matchedTenant = tenants.find(t => t.email.trim().toLowerCase() === emailLower);
+                    const companyName = matchedTenant?.companyName || "Vendor Merchant";
+                    const isBanned = matchedTenant?.isActive === false;
+                    const messages = supportChats.filter(
+                      m => (m.senderEmail || '').trim().toLowerCase() === emailLower || (m.receiverEmail || '').trim().toLowerCase() === emailLower
+                    );
                     const lastMsg = messages[messages.length - 1];
-                    const countIncomingUnread = messages.filter(m => m.receiverEmail === 'irfanksaeed@gmail.com' && !m.isRead).length;
-                    const isSelected = selectedChatUserEmail === email;
+                    const countIncomingUnread = messages.filter(
+                      m => (m.senderEmail || '').trim().toLowerCase() === emailLower && isAdminInboxEmail(m.receiverEmail) && !m.isRead
+                    ).length;
+                    const isSelected = selectedLower === emailLower;
                     
                     return (
                       <button
-                        key={email}
+                        key={emailLower}
                         type="button"
                         onClick={() => {
                           setSelectedChatUserEmail(email);
-                          markChatAsRead(email, 'irfanksaeed@gmail.com');
+                          adminInboxEmails.forEach(adminMail => markChatAsRead(email, adminMail));
+                          setSupportChats(getSupportChats());
                         }}
-                        className={`w-full text-left p-4 transition flex items-start gap-3 cursor-pointer border-none ${
-                          isSelected ? 'bg-indigo-950/40 text-white' : 'hover:bg-slate-850 text-slate-300'
+                        className={`w-full ${isSupportRtl ? 'text-right' : 'text-left'} p-4 transition flex items-start gap-3 cursor-pointer border-none ${
+                          isSelected ? 'bg-indigo-950/40 text-white' : 'hover:bg-slate-800 text-slate-300'
                         }`}
                       >
                         <div className="relative shrink-0">
@@ -3475,12 +4489,12 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           <p className="text-[10px] text-slate-400 truncate mt-0.5">{email}</p>
                           {lastMsg && (
                             <p className="text-[10px] text-slate-500 truncate mt-1">
-                              {lastMsg.senderEmail === 'irfanksaeed@gmail.com' ? 'You: ' : ''}{lastMsg.text}
+                              {isAdminInboxEmail(lastMsg.senderEmail) ? adminSupportTxt.youPrefix : ''}{lastMsg.text}
                             </p>
                           )}
                           {isBanned && (
                             <span className="inline-block mt-1 text-[8px] bg-rose-950 border border-rose-900/40 text-rose-400 font-extrabold px-1.5 py-0.5 rounded uppercase leading-none font-mono">
-                              Tenant Banned / چیٹ معطل ہے
+                              {adminSupportTxt.bannedTag}
                             </span>
                           )}
                         </div>
@@ -3492,135 +4506,160 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                       </button>
                     );
                   })
+                )}
+              </div>
+            </div>
+
+            {/* Chat Feed Column */}
+            <div className="col-span-1 lg:col-span-2 bg-slate-900 border border-slate-800 rounded-2xl flex flex-col overflow-hidden relative min-h-[360px]">
+              {selectedChatUserEmail ? (
+                <>
+                  {/* Active Thread Header */}
+                  <div className="p-4 border-b border-slate-800 bg-slate-950 flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center justify-center font-bold text-xs uppercase">
+                        {(selectedTenantMatch?.companyName || "Vendor").substring(0, 2)}
+                      </div>
+                      <div>
+                        <h4 className="font-extrabold text-xs text-white">
+                          {selectedTenantMatch?.companyName || "Vendor Merchant"}
+                        </h4>
+                        <p className="text-[10px] text-slate-500 font-mono">{selectedChatUserEmail}</p>
+                      </div>
+                    </div>
+                    
+                    {selectedTenantMatch?.isActive === false && (
+                      <div className="px-3 py-1 bg-rose-950 border border-rose-900/40 rounded-lg text-[9px] font-extrabold uppercase text-rose-400 font-mono flex items-center gap-1">
+                        <Lock className="w-3 h-3 animate-pulse" /> {adminSupportTxt.readOnly}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Messages Container */}
+                  <div className="flex-1 p-4 overflow-y-auto space-y-3.5 flex flex-col bg-slate-950/40">
+                    {activeThreadMessages.length === 0 ? (
+                      <div className="flex-1 flex flex-col items-center justify-center text-center text-xs text-slate-500 italic">
+                        {adminSupportTxt.noMessages}
+                      </div>
+                    ) : (
+                      activeThreadMessages.map((msg) => {
+                        const isMe = isAdminInboxEmail(msg.senderEmail);
+                        return (
+                          <div 
+                            key={msg.id}
+                            className={`flex flex-col max-w-[80%] ${isMe ? 'self-end items-end' : 'self-start items-start'}`}
+                          >
+                            <span className="text-[8px] text-slate-500 mb-0.5 font-bold font-mono">
+                              {isMe ? adminSupportTxt.adminSender : adminSupportTxt.merchantSender}
+                            </span>
+                            <div 
+                              className={`px-3 py-2 rounded-2xl text-xs leading-relaxed ${
+                                isMe 
+                                  ? 'bg-indigo-600 text-white rounded-tr-none shadow-md shadow-indigo-950/10' 
+                                  : 'bg-slate-800 text-slate-200 rounded-tl-none border border-white/5'
+                              }`}
+                            >
+                              {msg.text}
+                            </div>
+                            <span className="text-[8px] text-slate-600 mt-0.5 font-mono">
+                              {new Date(msg.timestamp).toLocaleString([], { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                    <div ref={chatFeedEndRef} />
+                  </div>
+
+                  {/* Send Reply Form */}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!adminChatText.trim() || !selectedChatUserEmail) return;
+                      
+                      addChatMessage('irfanksaeed@gmail.com', currentUser.companyName || 'Super Admin Irfan', selectedChatUserEmail, adminChatText.trim());
+                      adminInboxEmails.forEach(adminMail => markChatAsRead(selectedChatUserEmail, adminMail));
+                      setSupportChats(getSupportChats());
+                      setAdminChatText('');
+                      onRefreshStats();
+                      showFeedbackSuccess(adminSupportTxt.replySentToast, 2000);
+                    }}
+                    className="p-3 bg-slate-800 border-t border-slate-700 flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={adminChatText}
+                      onChange={(e) => setAdminChatText(e.target.value)}
+                      placeholder={adminSupportTxt.replyPlaceholder}
+                      className="flex-1 bg-slate-900 border border-indigo-500/10 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500/30 transition shadow-inner font-normal"
+                    />
+                    <button
+                      type="submit"
+                      className="p-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl transition cursor-pointer shadow-lg shrink-0"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  </form>
+                </>
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center text-center p-12 space-y-4">
+                  <MessageCircle className="w-14 h-14 text-indigo-500 stroke-[1.25] animate-pulse" />
+                  <div className="space-y-1">
+                    <p className="text-xs font-extrabold text-slate-300">{adminSupportTxt.deskTitle}</p>
+                    <p className="text-[10px] text-slate-500 max-w-[280px]">{adminSupportTxt.deskDesc}</p>
+                  </div>
+                </div>
               )}
             </div>
           </div>
-
-          {/* Chat Feed Column */}
-          <div className="col-span-1 lg:col-span-2 bg-slate-900 border border-slate-850 rounded-2xl flex flex-col overflow-hidden relative">
-            {selectedChatUserEmail ? (
-              <>
-                {/* Active Thread Header */}
-                <div className="p-4 border-b border-slate-850 bg-slate-905 flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-indigo-500/10 border border-indigo-550/20 text-indigo-400 flex items-center justify-center font-bold text-xs uppercase">
-                      {(getTenants().find(t => t.email.toLowerCase() === selectedChatUserEmail.toLowerCase())?.companyName || "Vendor")?.substring(0, 2)}
-                    </div>
-                    <div>
-                      <h4 className="font-extrabold text-xs text-white">
-                        {getTenants().find(t => t.email.toLowerCase() === selectedChatUserEmail.toLowerCase())?.companyName || "Vendor Merchant"}
-                      </h4>
-                      <p className="text-[10px] text-slate-500 font-mono">{selectedChatUserEmail}</p>
-                    </div>
-                  </div>
-                  
-                  {getTenants().find(t => t.email.toLowerCase() === selectedChatUserEmail.toLowerCase())?.isActive === false && (
-                    <div className="px-3 py-1 bg-rose-950 border border-rose-900/40 rounded-lg text-[9px] font-extrabold uppercase text-rose-400 font-mono flex items-center gap-1">
-                      <Lock className="w-3 h-3 animate-pulse" /> Read Only
-                    </div>
-                  )}
-                </div>
-
-                {/* Messages Container */}
-                <div className="flex-1 p-4 overflow-y-auto space-y-3.5 flex flex-col bg-slate-950/40">
-                  {getSupportChats()
-                    .filter(m => 
-                      (m.senderEmail === selectedChatUserEmail && m.receiverEmail === 'irfanksaeed@gmail.com') ||
-                      (m.senderEmail === 'irfanksaeed@gmail.com' && m.receiverEmail === selectedChatUserEmail)
-                    )
-                    .map((msg) => {
-                      const isMe = msg.senderEmail === 'irfanksaeed@gmail.com';
-                      return (
-                        <div 
-                          key={msg.id}
-                          className={`flex flex-col max-w-[80%] ${isMe ? 'self-end items-end' : 'self-start items-start'}`}
-                        >
-                          <span className="text-[8px] text-slate-500 mb-0.5 font-bold font-mono">
-                            {isMe ? 'Irfan (Platform Admin)' : 'Merchant Partner'}
-                          </span>
-                          <div 
-                            className={`px-3 py-2 rounded-2xl text-xs leading-relaxed ${
-                              isMe 
-                                ? 'bg-indigo-600 text-white rounded-tr-none shadow-md shadow-indigo-950/10' 
-                                : 'bg-slate-800 text-slate-200 rounded-tl-none border border-white/5'
-                            }`}
-                          >
-                            {msg.text}
-                          </div>
-                          <span className="text-[8px] text-slate-600 mt-0.5 font-mono">
-                            {new Date(msg.timestamp).toLocaleString([], { hour: '2-digit', minute: '2-digit' })}
-                          </span>
-                        </div>
-                      );
-                    })}
-                </div>
-
-                {/* Send Reply Form */}
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!adminChatText.trim()) return;
-                    
-                    addChatMessage('irfanksaeed@gmail.com', 'Super Admin Irfan', selectedChatUserEmail, adminChatText.trim());
-                    markChatAsRead(selectedChatUserEmail, 'irfanksaeed@gmail.com');
-                    setAdminChatText('');
-                    onRefreshStats();
-                    setSuccessMsg('Reply message dispatched instantly/ پیغام روانہ کر دیا گیا');
-                    setTimeout(() => setSuccessMsg(''), 2000);
-                  }}
-                  className="p-3 bg-slate-850 border-t border-slate-800 flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    value={adminChatText}
-                    onChange={(e) => setAdminChatText(e.target.value)}
-                    placeholder="Type reply to merchant / کاروباری ممبر کو جواب لکھیں..."
-                    className="flex-1 bg-slate-900 border border-indigo-500/10 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500/30 transition shadow-inner font-normal"
-                  />
-                  <button
-                    type="submit"
-                    className="p-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl transition cursor-pointer shadow-lg shrink-0"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </form>
-              </>
-            ) : (
-              <div className="flex-1 flex flex-col items-center justify-center text-center p-12 space-y-4">
-                <MessageCircle className="w-14 h-14 text-indigo-550 stroke-[1.25] animate-pulse" />
-                <div className="space-y-1">
-                  <p className="text-xs font-extrabold text-slate-300">Live Communication Channels Desk</p>
-                  <p className="text-[10px] text-slate-500 max-w-[280px]">Select a vendor thread on the left pane to commence secure live communication or answer emergency questions.</p>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      ) : (
+        );
+      })() : (
         /* REPORTS TAB */
         <div className="space-y-6 animate-fadeIn">
           {/* Bento Cards Row */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
             {/* Cumulative Platform Revenue */}
-            <div className="bg-slate-900 border border-slate-850 p-5 rounded-3xl relative overflow-hidden flex flex-col justify-between">
+            <div className="bg-slate-900 border border-slate-800 p-5 rounded-3xl relative overflow-hidden flex flex-col justify-between">
               <div className="absolute right-0 bottom-0 p-4 opacity-5">
-                <BarChart3 className="w-24 h-24 text-indigo-505" />
+                <BarChart3 className="w-24 h-24 text-indigo-500" />
               </div>
               <div>
                 <span className="text-[10px] font-black tracking-wider text-slate-400 uppercase">Actual Cumulative Platform Revenue (کل آمدنی)</span>
-                <h3 className="text-2xl font-mono font-black text-emerald-400 mt-1">
-                  ${tenants.reduce((sum, t) => sum + getDashboardStats(t.id).totalSales, 0).toLocaleString()}
-                </h3>
+                {(() => {
+                  const byCurrency = new Map<string, number>();
+                  tenants.forEach(t => {
+                    const curr = t.currency || 'USD';
+                    const sales = getDashboardStats(t.id).totalSales;
+                    byCurrency.set(curr, (byCurrency.get(curr) || 0) + sales);
+                  });
+                  const entries = Array.from(byCurrency.entries()).filter(([, val]) => val > 0);
+                  if (entries.length === 0) {
+                    return <h3 className="text-2xl font-mono font-black text-emerald-400 mt-1">0</h3>;
+                  }
+                  if (entries.length === 1) {
+                    const [curr, total] = entries[0];
+                    return <h3 className="text-2xl font-mono font-black text-emerald-400 mt-1">{curr} {total.toLocaleString()}</h3>;
+                  }
+                  return (
+                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
+                      {entries.map(([curr, total]) => (
+                        <span key={curr} className="text-lg font-mono font-black text-emerald-400">
+                          {curr} {total.toLocaleString()}
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })()}
               </div>
               <p className="text-[10px] text-slate-500 mt-2 font-semibold">
-                Combined actual turnover from all <span className="text-emerald-405 font-bold">{tenants.length} running businesses</span> on this ERP platform.
+                Combined actual turnover from all <span className="text-emerald-400 font-bold">{tenants.length} running businesses</span> grouped by currency.
               </p>
             </div>
 
             {/* Daily Terminals Connected */}
-            <div className="bg-slate-900 border border-slate-850 p-5 rounded-3xl relative overflow-hidden flex flex-col justify-between">
+            <div className="bg-slate-900 border border-slate-800 p-5 rounded-3xl relative overflow-hidden flex flex-col justify-between">
               <div className="absolute right-0 bottom-0 p-4 opacity-5">
-                <Users className="w-24 h-24 text-indigo-505" />
+                <Users className="w-24 h-24 text-indigo-500" />
               </div>
               <div>
                 <span className="text-[10px] font-black tracking-wider text-slate-400 uppercase">Live Connected Consoles Right Now</span>
@@ -3629,18 +4668,18 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                 </h3>
               </div>
               <p className="text-[10px] text-slate-500 mt-2 font-semibold">
-                Captured real-time browser pings synced within the last 4 seconds.
+                Captured real-time browser pings synced within the last 60 seconds.
               </p>
             </div>
 
             {/* Security Threat Alerts Level */}
-            <div className="bg-slate-900 border border-slate-850 p-5 rounded-3xl relative overflow-hidden flex flex-col justify-between">
+            <div className="bg-slate-900 border border-slate-800 p-5 rounded-3xl relative overflow-hidden flex flex-col justify-between">
               <div className="absolute right-0 bottom-0 p-4 opacity-5">
                 <ShieldAlert className="w-24 h-24 text-rose-500" />
               </div>
               <div>
                 <span className="text-[10px] font-black tracking-wider text-slate-400 uppercase">Security Evasion / Evasion Alarms</span>
-                <h3 className="text-2xl font-mono font-black text-rose-450 mt-1">
+                <h3 className="text-2xl font-mono font-black text-rose-400 mt-1">
                   {accessLogs.filter(l => l.action.toLowerCase().includes('banned') || l.action.toLowerCase().includes('evas')).length}
                 </h3>
               </div>
@@ -3652,30 +4691,31 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
           {/* Revenue Contributions breakdown table & Most Busiest sections */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="bg-slate-900 border border-slate-850 rounded-2xl p-5 space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-850 pb-3">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h4 className="font-extrabold text-[11px] uppercase text-slate-300">Tenant Financial Output & Database Utilization Footprint</h4>
                 <span className="text-[8px] font-mono bg-indigo-950 text-indigo-400 px-2 py-0.5 rounded uppercase font-bold">Audit</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-[11px] text-slate-300">
                   <thead>
-                    <tr className="border-b border-slate-850 text-slate-400 text-[9px] uppercase tracking-wider font-bold">
+                    <tr className="border-b border-slate-800 text-slate-400 text-[9px] uppercase tracking-wider font-bold">
                       <th className="py-2">Tenant Company</th>
                       <th className="py-2">Total Sales (آمدنی)</th>
                       <th className="py-2">Total Expenses (اخراجات)</th>
                       <th className="py-2 text-right">Database Footprint</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-850">
+                  <tbody className="divide-y divide-slate-800">
                     {tenants.map(t => {
                       const stats = getDashboardStats(t.id);
+                      const curr = t.currency || 'USD';
                       const itemUsage = (t.language !== 'en' ? 12 : 6) + t.companyName.length;
                       return (
-                        <tr key={t.id} className="hover:bg-slate-850/30">
+                        <tr key={t.id} className="hover:bg-slate-800/30">
                           <td className="py-2.5 font-semibold text-white">{t.companyName}</td>
-                          <td className="py-2.5 font-mono text-emerald-400 font-bold">${stats.totalSales.toLocaleString()}</td>
-                          <td className="py-2.5 font-mono text-rose-450">${stats.totalExpenses.toLocaleString()}</td>
+                          <td className="py-2.5 font-mono text-emerald-400 font-bold">{curr} {stats.totalSales.toLocaleString()}</td>
+                          <td className="py-2.5 font-mono text-rose-400">{curr} {stats.totalExpenses.toLocaleString()}</td>
                           <td className="py-2.5 text-right font-mono text-slate-400">{(itemUsage * 0.45).toFixed(2)} KB</td>
                         </tr>
                       );
@@ -3686,8 +4726,8 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
             </div>
 
             {/* Feature Usage Density Chart */}
-            <div className="bg-slate-900 border border-slate-850 rounded-2xl p-5 space-y-5">
-              <div className="flex items-center justify-between border-b border-slate-850 pb-3">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-5">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h4 className="font-extrabold text-[11px] uppercase text-slate-300">Activity Density Rank: Core ERP Modules</h4>
                 <span className="text-[8px] font-mono bg-emerald-950 text-emerald-400 px-2 py-0.5 rounded uppercase font-bold">Analytical Logs</span>
               </div>
@@ -3725,21 +4765,27 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       {showCreateModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-sm" onClick={() => setShowCreateModal(false)} />
-          <div className="relative glass w-full max-w-lg bg-slate-900 rounded-2xl border border-indigo-505/20 shadow-2xl overflow-hidden animate-slideUp">
-            <div className="px-5 py-4 bg-slate-900 border-b border-slate-850 flex items-center justify-between">
+          <div className="relative glass w-full max-w-lg bg-slate-900 rounded-2xl border border-indigo-500/20 shadow-2xl overflow-hidden animate-slideUp">
+            <div className="px-5 py-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <PlusCircle className="w-5 h-5 text-indigo-400" />
                 <span className="font-extrabold text-white text-sm">Provision New Client Workspace (مزید اختیارات)</span>
               </div>
               <button 
                 onClick={() => setShowCreateModal(false)}
-                className="p-1 text-slate-400 hover:text-white rounded bg-slate-800 cursor-pointer hover:bg-slate-750"
+                className="p-1 text-slate-400 hover:text-white rounded bg-slate-800 cursor-pointer hover:bg-slate-700"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleCreateBusiness} className="p-5 space-y-4 text-slate-300 max-h-[82vh] overflow-y-auto">
+              {modalError && (
+                <div className="bg-rose-950/60 border border-rose-500/40 text-rose-300 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{modalError}</span>
+                </div>
+              )}
               {/* Row 1 */}
               <div className="grid grid-cols-2 gap-3.5">
                 <div className="space-y-1.5">
@@ -3894,7 +4940,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-755 text-slate-300 rounded-lg text-xs font-bold transition cursor-pointer"
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-bold transition cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -3916,24 +4962,30 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-sm" onClick={() => setShowEditModal(false)} />
           
-          <div className="relative glass w-full max-w-xl bg-slate-900 rounded-2xl border border-indigo-505/20 shadow-2xl overflow-hidden animate-slideUp">
-            <div className="px-5 py-4 bg-slate-950/80 border-b border-slate-850 flex items-center justify-between">
+          <div className="relative glass w-full max-w-xl bg-slate-900 rounded-2xl border border-indigo-500/20 shadow-2xl overflow-hidden animate-slideUp">
+            <div className="px-5 py-4 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Edit3 className="w-4 h-4 text-indigo-400" />
                 <span className="font-extrabold text-white text-sm">Control Session: {editingTenant.companyName}</span>
               </div>
               <button 
                 onClick={() => setShowEditModal(false)}
-                className="p-1 text-slate-400 hover:text-white rounded bg-slate-800 cursor-pointer hover:bg-slate-750"
+                className="p-1 text-slate-400 hover:text-white rounded bg-slate-800 cursor-pointer hover:bg-slate-700"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleSaveEdit} className="p-5 space-y-3 text-slate-300 max-h-[81vh] overflow-y-auto">
+              {modalError && (
+                <div className="bg-rose-950/60 border border-rose-500/40 text-rose-300 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{modalError}</span>
+                </div>
+              )}
               
               {/* Profile card summary info */}
-              <div className="p-3 bg-slate-950/45 rounded-xl border border-slate-850 flex items-center justify-between gap-3 flex-wrap">
+              <div className="p-3 bg-slate-950/45 rounded-xl border border-slate-800 flex items-center justify-between gap-3 flex-wrap">
                 <div className="flex items-center gap-2.5">
                   <div className="w-9 h-9 rounded-lg bg-indigo-950/50 text-indigo-400 flex items-center justify-center font-bold text-sm">
                     {editingTenant.companyName.substring(0, 2).toUpperCase()}
@@ -3951,7 +5003,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                       setShowEditModal(false);
                       onImpersonate(editingTenant);
                     }}
-                    className="px-2.5 py-1 bg-indigo-650 hover:bg-indigo-600 text-white font-extrabold text-[10px] rounded-md transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
+                    className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-600 text-white font-extrabold text-[10px] rounded-md transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
                   >
                     <Fingerprint className="w-3.5 h-3.5" />
                     Launch As This Tenant
@@ -3962,7 +5014,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               {/* Grid block: Basic credentials */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Business registration Name</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Business registration Name</label>
                   <input
                     type="text"
                     required
@@ -3972,7 +5024,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Administrative Login Email</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Administrative Login Email</label>
                   <input
                     type="email"
                     required
@@ -3986,7 +5038,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               {/* Password update direct hook & Mobile Phone */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider flex items-center gap-1">
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider flex items-center gap-1">
                     <Key className="w-3 h-3 text-indigo-400" /> Administrative Password reset
                   </label>
                   <input
@@ -3994,7 +5046,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                     value={editPasswordSha}
                     onChange={(e) => setEditPasswordSha(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-2.5 text-xs text-white font-mono"
-                    placeholder="Wipe / overwrite password plaintext"
+                    placeholder="Leave blank to keep current password"
                   />
                 </div>
                 <div className="space-y-1">
@@ -4013,7 +5065,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
               {/* Address details */}
               <div className="space-y-1">
-                <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Corporate Address Listing</label>
+                <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Corporate Address Listing</label>
                 <input
                   type="text"
                   value={editAddress}
@@ -4025,7 +5077,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               {/* Status and Role Control settings */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Account Active status</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Account Active status</label>
                   <select
                     value={editIsActive ? 'true' : 'false'}
                     onChange={(e) => setEditIsActive(e.target.value === 'true')}
@@ -4037,7 +5089,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Authorization Role</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Authorization Role</label>
                   <select
                     value={editRole}
                     onChange={(e) => setEditRole(e.target.value as any)}
@@ -4053,7 +5105,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               {/* Currencies, languages and tax references */}
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Invoice Currency</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Invoice Currency</label>
                   <select
                     value={editCurrency}
                     onChange={(e) => setEditCurrency(e.target.value as any)}
@@ -4068,7 +5120,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Print/Display Lang</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Print/Display Lang</label>
                   <select
                     value={editLanguage}
                     onChange={(e) => setEditLanguage(e.target.value as any)}
@@ -4082,7 +5134,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">TRN Tax ID Ref (Optional)</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">TRN Tax ID Ref (Optional)</label>
                   <input
                     type="text"
                     value={editTaxNumber}
@@ -4095,7 +5147,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               {/* Tax rate edit and default prefix */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Standard system Tax Rate (%) (Optional)</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Standard system Tax Rate (%) (Optional)</label>
                   <input
                     type="number"
                     value={editTaxRate}
@@ -4104,7 +5156,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Invoice Serial Prefix</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Invoice Serial Prefix</label>
                   <input
                     type="text"
                     value={editInvoicePrefix}
@@ -4116,7 +5168,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
               {/* Standard remarks terms */}
               <div className="space-y-1">
-                <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Invoice Standard Bottom Notes</label>
+                <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Invoice Standard Bottom Notes</label>
                 <textarea
                   value={editInvoiceNotes}
                   onChange={(e) => setEditInvoiceNotes(e.target.value)}
@@ -4126,9 +5178,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               </div>
 
               {/* License subscriptions */}
-              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-850">
+              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">License validity state</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">License validity state</label>
                   <select
                     value={editSubStatus}
                     onChange={(e) => setEditSubStatus(e.target.value as any)}
@@ -4140,7 +5192,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Access Expiry calendar</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Access Expiry calendar</label>
                   <input
                     type="date"
                     value={editExpiry}
@@ -4151,9 +5203,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               </div>
 
               {/* Advanced Controls: Subscription Plan, Billing Health, Suspensions */}
-              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-850">
+              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">ERP Subscription Plan</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">ERP Subscription Plan</label>
                   <select
                     value={editSubscriptionPlan}
                     onChange={(e) => setEditSubscriptionPlan(e.target.value as any)}
@@ -4165,7 +5217,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider">Billing Payment Status</label>
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Billing Payment Status</label>
                   <select
                     value={editPaymentStatus}
                     onChange={(e) => setEditPaymentStatus(e.target.value as any)}
@@ -4179,9 +5231,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               </div>
 
               {/* Real-time Time-Based Access Constraints */}
-              <div className="grid grid-cols-2 gap-3 pt-2 border-D border-slate-850">
+              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800">
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-455 tracking-wider flex items-center gap-1">
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider flex items-center gap-1">
                     <Clock className="w-3 h-3 text-indigo-400" /> Start Bound Hour (HH:MM)
                   </label>
                   <input
@@ -4193,7 +5245,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[9px] uppercase font-bold text-slate-455 tracking-wider flex items-center gap-1">
+                  <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider flex items-center gap-1">
                     <Clock className="w-3 h-3 text-indigo-400" /> End Bound Hour (HH:MM)
                   </label>
                   <input
@@ -4208,7 +5260,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
               {/* Temporary Lockout / Temporary Suspension Until Calendar date */}
               <div className="space-y-1">
-                <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider flex items-center gap-1 text-rose-455">
+                <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider flex items-center gap-1 text-rose-400">
                   <AlertTriangle className="w-3 h-3" /> Suspend Account Temporarily Until (موقتی معطلی)
                 </label>
                 <input
@@ -4221,9 +5273,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               </div>
 
               {/* Module Banning Block */}
-              <div className="space-y-2 pt-2 border-t border-slate-850">
-                <label className="text-[9px] uppercase font-bold text-slate-450 tracking-wider block">Restrict Modules Access (ماڈیول بلاک فہرست)</label>
-                <div className="grid grid-cols-2 gap-2 bg-slate-955 p-3 rounded-xl border border-slate-850">
+              <div className="space-y-2 pt-2 border-t border-slate-800">
+                <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider block">Restrict Modules Access (ماڈیول بلاک فہرست)</label>
+                <div className="grid grid-cols-2 gap-2 bg-slate-950 p-3 rounded-xl border border-slate-800">
                   {[
                     { id: 'dashboard', label: '📊 Dashboard Monitoring Overview' },
                     { id: 'inventory', label: '📦 Products & Inventory Directory' },
@@ -4273,7 +5325,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                       <strong>Critical Action warning:</strong> This will delete this business profile <strong>permanently</strong> from OmniSuite, including all of their customer contact archives, catalog prices, stock parameters, and PDF invoice receipt registers. There is absolutely NO rollback option.
                     </p>
                     <div className="space-y-1.5">
-                      <label className="text-[9px] uppercase font-bold text-rose-450 tracking-wider">Type <span className="text-white underline select-all">CONFIRM DELETE</span> to proceed</label>
+                      <label className="text-[9px] uppercase font-bold text-rose-400 tracking-wider">Type <span className="text-white underline select-all">CONFIRM DELETE</span> to proceed</label>
                       <div className="flex gap-2">
                         <input
                           type="text"
@@ -4286,7 +5338,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                           type="button"
                           disabled={deleteConfirmTyped !== 'CONFIRM DELETE' || editingTenant.id === currentUser.id}
                           onClick={() => executePurgeDelete(editingTenant.id)}
-                          className="px-3 py-1.5 bg-rose-750 hover:bg-rose-600 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-extrabold uppercase text-[10px] rounded-lg tracking-wider transition-all shadow-lg flex items-center gap-1 shrink-0 cursor-pointer"
+                          className="px-3 py-1.5 bg-rose-700 hover:bg-rose-600 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-extrabold uppercase text-[10px] rounded-lg tracking-wider transition-all shadow-lg flex items-center gap-1 shrink-0 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           Purge Account
@@ -4304,7 +5356,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                 <button
                   type="button"
                   onClick={() => setShowEditModal(false)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-750 text-slate-300 rounded-lg text-xs font-bold transition cursor-pointer"
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-bold transition cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -4321,235 +5373,383 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         </div>
       )}
 
-      {/* TENANT ACCESS TIME & VALIDITY CONTROL MODAL (SUPER ADMIN DIRECT CONTROL) */}
-      {showTimeModal && timeModalTenant && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-fadeIn">
-          <div className="bg-slate-900 border border-amber-500/40 rounded-3xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl p-6 space-y-5 relative">
-            {/* Modal Header */}
-            <div className="flex justify-between items-start pb-4 border-b border-amber-500/20">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="p-2 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/30">
-                    <Timer className="w-5 h-5" />
-                  </span>
-                  <h3 className="text-base font-black text-white tracking-tight">
-                    Tenant Access Time & Duration Manager
-                  </h3>
+      {/* UNIFIED ACCESS TIME & VALIDITY CONTROL MODAL (WORKS FOR BOTH BUSINESSES & CUSTOMERS) */}
+      {showTimeModal && (timeModalTenant || timeModalCustomer) && (() => {
+        const targetName = timeModalTenant ? timeModalTenant.companyName : timeModalCustomer!.name;
+        const targetEmail = timeModalTenant ? timeModalTenant.email : timeModalCustomer!.email;
+        const targetPhone = timeModalTenant ? timeModalTenant.phone : timeModalCustomer!.phone;
+        const currentExpiry = timeModalTenant
+          ? (timeModalTenant.isGuestPass ? (timeModalTenant.guestExpiresAt || timeModalTenant.subscriptionExpiry) : timeModalTenant.subscriptionExpiry)
+          : timeModalCustomer!.accessExpiresAt;
+        const isExpiredNow = timeModalTenant
+          ? isTenantAccessExpired(timeModalTenant)
+          : isCustomerAccessExpired(timeModalCustomer!);
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-fadeIn"
+            onClick={() => setShowTimeModal(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-slate-900 border border-amber-500/40 rounded-3xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl p-6 space-y-5 relative"
+            >
+              {/* Modal Header */}
+              <div className="flex justify-between items-start pb-4 border-b border-amber-500/20">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="p-2 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                      <Timer className="w-5 h-5" />
+                    </span>
+                    <h3 className="text-base font-black text-white tracking-tight">
+                      {timeModalTenant ? 'Business Access Time & Duration Manager' : 'Customer Access Time & Duration Manager'}
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-300 font-urdu leading-relaxed">
+                    سپر ایڈمن کنٹرول: رسائی کی مدت تبدیل کریں، وقت بڑھائیں یا مستقل رسائی دیں
+                  </p>
                 </div>
-                <p className="text-xs text-slate-300 font-urdu leading-relaxed">
-                  سپر ایڈمن کنٹرول: اس ٹیننٹ کی رسائی کی مدت تبدیل کریں، وقت بڑھائیں یا مستقل رسائی دیں
-                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowTimeModal(false)}
+                  className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white rounded-xl transition cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Target Overview Badge */}
+              <div className="bg-slate-950/80 border border-slate-800 p-4 rounded-2xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                <div>
+                  <div className="font-extrabold text-white text-sm">{targetName}</div>
+                  <div className="text-xs text-indigo-400 font-mono">{targetEmail}</div>
+                  {targetPhone && <div className="text-[11px] text-slate-400 font-mono">{targetPhone}</div>}
+                </div>
+                <div className="text-right">
+                  <span className="text-[10px] text-slate-400 font-mono block">Current Expiry Status</span>
+                  <span className={`px-2.5 py-1 rounded-xl text-xs font-mono font-bold inline-block mt-0.5 ${
+                    !currentExpiry
+                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                      : isExpiredNow
+                      ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                      : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                  }`}>
+                    {currentExpiry ? `Expires: ${currentExpiry.split('T')[0]}` : '👑 Lifetime Permanent'}
+                  </span>
+                </div>
+              </div>
+
+              {/* 1-Click Quick Extension Buttons */}
+              <div className="space-y-2">
+                <label className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  Quick 1-Click Duration Extension (فوری وقت بڑھائیں):
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExtendTarget('24h')}
+                    disabled={timeModalSubmitting}
+                    className="p-2.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
+                  >
+                    ⏱️ +24 Hours
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExtendTarget('7d')}
+                    disabled={timeModalSubmitting}
+                    className="p-2.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
+                  >
+                    📅 +7 Days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExtendTarget('30d')}
+                    disabled={timeModalSubmitting}
+                    className="p-2.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
+                  >
+                    📅 +30 Days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExtendTarget('90d')}
+                    disabled={timeModalSubmitting}
+                    className="p-2.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
+                  >
+                    📅 +90 Days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExtendTarget('180d')}
+                    disabled={timeModalSubmitting}
+                    className="p-2.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
+                  >
+                    📅 +180 Days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExtendTarget('365d')}
+                    disabled={timeModalSubmitting}
+                    className="p-2.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
+                  >
+                    📅 +1 Year
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExtendTarget('permanent')}
+                    disabled={timeModalSubmitting}
+                    className="col-span-2 p-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white rounded-xl text-xs font-black transition flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-amber-950/40 font-mono uppercase tracking-wider"
+                  >
+                    <Crown className="w-4 h-4 text-amber-200" />
+                    👑 Set Lifetime Permanent
+                  </button>
+                </div>
+              </div>
+
+              {/* Custom Expiry & Settings Form */}
+              <form onSubmit={handleSaveTimeModal} className="space-y-4 pt-2 border-t border-slate-800">
+                {modalError && (
+                  <div className="bg-rose-950/60 border border-rose-500/40 text-rose-300 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{modalError}</span>
+                  </div>
+                )}
+                <div className="bg-slate-950/60 border border-slate-800 p-4 rounded-2xl space-y-3">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-white flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={timeModalIsPermanent}
+                        onChange={(e) => setTimeModalIsPermanent(e.target.checked)}
+                        className="w-4 h-4 rounded text-amber-500 focus:ring-amber-500 bg-slate-900 border-slate-700"
+                      />
+                      <span>Lifetime Permanent Access (بغیر تاریخ کے مستقل رسائی)</span>
+                    </label>
+                    {timeModalIsPermanent && (
+                      <span className="text-[10px] text-amber-300 font-mono font-bold bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30">
+                        No Expiry Date
+                      </span>
+                    )}
+                  </div>
+
+                  {!timeModalIsPermanent && (
+                    <div className="space-y-1.5 pt-1">
+                      <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                        <CalendarDays className="w-3.5 h-3.5 text-indigo-400" />
+                        Specific Access Expiry Date (رسائی کی آخری تاریخ)
+                      </label>
+                      <input
+                        type="date"
+                        value={timeModalExpiry}
+                        onChange={(e) => setTimeModalExpiry(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-mono"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Operating Hours (Businesses) and Status */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  {timeModalTenant && (
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-indigo-400" />
+                        Daily Operating Window (روزانہ کھلنے کا وقت)
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="time"
+                          value={timeModalHoursStart}
+                          onChange={(e) => setTimeModalHoursStart(e.target.value)}
+                          className="w-1/2 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-2 py-2 text-xs text-white outline-none font-mono"
+                        />
+                        <span className="text-slate-500 text-xs">-</span>
+                        <input
+                          type="time"
+                          value={timeModalHoursEnd}
+                          onChange={(e) => setTimeModalHoursEnd(e.target.value)}
+                          className="w-1/2 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-2 py-2 text-xs text-white outline-none font-mono"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className={`space-y-1.5 ${!timeModalTenant ? 'sm:col-span-2' : ''}`}>
+                    <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                      <Shield className="w-3.5 h-3.5 text-indigo-400" />
+                      Access Status (اسٹیٹس)
+                    </label>
+                    <select
+                      value={timeModalStatus}
+                      onChange={(e) => setTimeModalStatus(e.target.value as any)}
+                      className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-bold"
+                    >
+                      <option value="active">Active (فعال - رسائی کی اجازت ہے)</option>
+                      <option value="expired">Expired (مدت ختم - رسائی بلاک)</option>
+                      <option value="inactive">Blocked / Inactive (بلاک)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Temporary Suspension (Businesses) */}
+                {timeModalTenant && (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-rose-300 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                      Temporary Suspension Until (عارضی طور پر معطل رکھیں)
+                    </label>
+                    <input
+                      type="date"
+                      value={timeModalSuspendedUntil}
+                      onChange={(e) => setTimeModalSuspendedUntil(e.target.value)}
+                      className="w-full bg-slate-950 border border-rose-900/40 focus:border-rose-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-mono"
+                    />
+                    <p className="text-[10px] text-slate-500">
+                      اگر آپ کسی مخصوص تاریخ تک رسائی روکنا چاہتے ہیں تو یہاں تاریخ منتخب کریں، ورنہ خالی چھوڑ دیں۔
+                    </p>
+                  </div>
+                )}
+
+                {/* Action Buttons */}
+                <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowTimeModal(false)}
+                    className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={timeModalSubmitting}
+                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition shadow-lg cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save Changes / محفوظ کریں
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Quick Password Reset Modal (replaces browser prompt) */}
+      {resetPwdTenant && (
+        <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
+          <div className="absolute inset-0" onClick={() => setResetPwdTenant(null)} />
+          <div className="relative z-10 w-full max-w-md bg-slate-900 border border-indigo-500/35 rounded-2xl p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+                  <Key className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">Reset User Password</h3>
+                  <p className="text-[11px] text-slate-400 truncate max-w-[240px]">
+                    {resetPwdTenant.companyName} ({resetPwdTenant.email})
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setShowTimeModal(false)}
-                className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white rounded-xl transition cursor-pointer"
+                onClick={() => setResetPwdTenant(null)}
+                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Target Tenant Overview Badge */}
-            <div className="bg-slate-950/80 border border-slate-800 p-4 rounded-2xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-              <div>
-                <div className="font-extrabold text-white text-sm">{timeModalTenant.companyName}</div>
-                <div className="text-xs text-indigo-400 font-mono">{timeModalTenant.email}</div>
-                {timeModalTenant.phone && <div className="text-[11px] text-slate-400 font-mono">{timeModalTenant.phone}</div>}
-              </div>
-              <div className="text-right">
-                <span className="text-[10px] text-slate-400 font-mono block">Current Expiry Status</span>
-                <span className={`px-2.5 py-1 rounded-xl text-xs font-mono font-bold inline-block mt-0.5 ${
-                  !timeModalTenant.subscriptionExpiry
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                    : new Date(timeModalTenant.subscriptionExpiry).getTime() < Date.now()
-                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                    : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                }`}>
-                  {timeModalTenant.subscriptionExpiry ? `Expires: ${timeModalTenant.subscriptionExpiry}` : '👑 Lifetime Permanent'}
-                </span>
-              </div>
-            </div>
-
-            {/* 1-Click Quick Extension Buttons */}
-            <div className="space-y-2">
-              <label className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-                <Zap className="w-3.5 h-3.5 text-amber-400" />
-                Quick 1-Click Duration Extension (فوری وقت بڑھائیں):
-              </label>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleQuickExtendTenant('24h')}
-                  disabled={timeModalSubmitting}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-850 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
-                >
-                  ⏱️ +24 Hours
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuickExtendTenant('7d')}
-                  disabled={timeModalSubmitting}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-850 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
-                >
-                  📅 +7 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuickExtendTenant('30d')}
-                  disabled={timeModalSubmitting}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-850 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
-                >
-                  📅 +30 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuickExtendTenant('90d')}
-                  disabled={timeModalSubmitting}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-850 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
-                >
-                  📅 +90 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuickExtendTenant('180d')}
-                  disabled={timeModalSubmitting}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-850 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
-                >
-                  📅 +180 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuickExtendTenant('365d')}
-                  disabled={timeModalSubmitting}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-850 border border-slate-800 hover:border-indigo-500/40 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer font-mono"
-                >
-                  📅 +1 Year
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuickExtendTenant('permanent')}
-                  disabled={timeModalSubmitting}
-                  className="col-span-2 p-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white rounded-xl text-xs font-black transition flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-amber-950/40 font-mono uppercase tracking-wider"
-                >
-                  <Crown className="w-4 h-4 text-amber-200" />
-                  👑 Set Lifetime Permanent
-                </button>
-              </div>
-            </div>
-
-            {/* Custom Expiry & Settings Form */}
-            <form onSubmit={handleSaveTimeModal} className="space-y-4 pt-2 border-t border-slate-800">
-              <div className="bg-slate-950/60 border border-slate-850 p-4 rounded-2xl space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-white flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={timeModalIsPermanent}
-                      onChange={(e) => setTimeModalIsPermanent(e.target.checked)}
-                      className="w-4 h-4 rounded text-amber-500 focus:ring-amber-500 bg-slate-900 border-slate-700"
-                    />
-                    <span>Lifetime Permanent Access (بغیر تاریخ کے مستقل رسائی)</span>
-                  </label>
-                  {timeModalIsPermanent && (
-                    <span className="text-[10px] text-amber-300 font-mono font-bold bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30">
-                      No Expiry Date
-                    </span>
-                  )}
+            <form onSubmit={handleConfirmQuickResetPassword} className="space-y-4">
+              {modalError && (
+                <div className="bg-rose-950/60 border border-rose-500/40 text-rose-300 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{modalError}</span>
                 </div>
-
-                {!timeModalIsPermanent && (
-                  <div className="space-y-1.5 pt-1">
-                    <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
-                      <CalendarDays className="w-3.5 h-3.5 text-indigo-400" />
-                      Specific Access Expiry Date (رسائی کی آخری تاریخ)
-                    </label>
-                    <input
-                      type="date"
-                      value={timeModalExpiry}
-                      onChange={(e) => setTimeModalExpiry(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-mono"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* Operating Hours and Lockout */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-indigo-400" />
-                    Daily Operating Window (روزانہ کھلنے کا وقت)
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="time"
-                      value={timeModalHoursStart}
-                      onChange={(e) => setTimeModalHoursStart(e.target.value)}
-                      className="w-1/2 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-2 py-2 text-xs text-white outline-none font-mono"
-                    />
-                    <span className="text-slate-500 text-xs">-</span>
-                    <input
-                      type="time"
-                      value={timeModalHoursEnd}
-                      onChange={(e) => setTimeModalHoursEnd(e.target.value)}
-                      className="w-1/2 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-2 py-2 text-xs text-white outline-none font-mono"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
-                    <Shield className="w-3.5 h-3.5 text-indigo-400" />
-                    Subscription Status (اسٹیٹس)
-                  </label>
-                  <select
-                    value={timeModalStatus}
-                    onChange={(e) => setTimeModalStatus(e.target.value as any)}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-bold"
-                  >
-                    <option value="active">Active (فعال - رسائی کی اجازت ہے)</option>
-                    <option value="expired">Expired (مدت ختم - رسائی بلاک)</option>
-                    <option value="inactive">Inactive (غیر فعال)</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Temporary Suspension */}
+              )}
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-rose-300 flex items-center gap-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
-                  Temporary Suspension Until (عارضی طور پر معطل رکھیں)
+                <label className="text-xs font-bold text-slate-300 block">
+                  New Password (Current: <span className="font-mono text-indigo-300">{resetPwdTenant.passwordSha || 'N/A'}</span>)
                 </label>
                 <input
-                  type="date"
-                  value={timeModalSuspendedUntil}
-                  onChange={(e) => setTimeModalSuspendedUntil(e.target.value)}
-                  className="w-full bg-slate-950 border border-rose-900/40 focus:border-rose-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-mono"
+                  type="text"
+                  required
+                  autoFocus
+                  value={resetPwdValue}
+                  onChange={(e) => setResetPwdValue(e.target.value)}
+                  placeholder="Enter new password..."
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono outline-none"
                 />
-                <p className="text-[10px] text-slate-500">
-                  اگر آپ کسی مخصوص تاریخ تک رسائی روکنا چاہتے ہیں تو یہاں تاریخ منتخب کریں، ورنہ خالی چھوڑ دیں۔
-                </p>
               </div>
 
-              {/* Action Buttons */}
-              <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-800">
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
                 <button
                   type="button"
-                  onClick={() => setShowTimeModal(false)}
-                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-750 text-slate-300 rounded-xl text-xs font-bold transition cursor-pointer"
+                  onClick={() => setResetPwdTenant(null)}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={timeModalSubmitting}
-                  className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition shadow-lg cursor-pointer"
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  Save Changes / محفوظ کریں
+                  <span>Reset Password</span>
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Action Modal (replaces browser window.confirm) */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-[140] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
+          <div className="absolute inset-0" onClick={() => setConfirmDialog(null)} />
+          <div className="relative z-10 w-full max-w-md bg-slate-900 border border-rose-500/40 rounded-2xl p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center text-rose-400 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">{confirmDialog.title}</h3>
+                  <p className="text-[11px] text-slate-400">Admin Confirmation Required</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">{confirmDialog.message}</p>
+
+            <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold cursor-pointer transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = confirmDialog.onConfirm;
+                  setConfirmDialog(null);
+                  action();
+                }}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition shadow-lg"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{confirmDialog.confirmLabel}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

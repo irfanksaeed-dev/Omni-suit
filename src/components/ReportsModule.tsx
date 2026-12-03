@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { UserTenant } from '../types';
 import { translations, currencySymbols } from '../translations';
-import { getSales, getExpenses, getInvoices, getProducts } from '../db';
+import { getSales, getExpenses, getInvoices, getProducts, isLegacySeedInvoice } from '../db';
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import { TrendingUp, FileSpreadsheet, BarChart2, Calendar, ShoppingBag, PieChart as PieIcon, Coins } from 'lucide-react';
 
@@ -10,8 +10,8 @@ interface ReportsModuleProps {
 }
 
 export default function ReportsModule({ user }: ReportsModuleProps) {
-  const t = translations[user.language];
-  const symbol = currencySymbols[user.currency];
+  const t = translations[user.language] || translations.en;
+  const symbol = currencySymbols[user.currency] || '$';
 
   const [dbKey, setDbKey] = useState(0);
 
@@ -26,8 +26,26 @@ export default function ReportsModule({ user }: ReportsModuleProps) {
   }, []);
 
   const sales = useMemo(() => getSales(user.id), [user.id, dbKey]);
+  const invoices = useMemo(() => getInvoices(user.id), [user.id, dbKey]);
   const expenses = useMemo(() => getExpenses(user.id), [user.id, dbKey]);
   const products = useMemo(() => getProducts(user.id), [user.id, dbKey]);
+
+  const effectiveSales = useMemo(() => {
+    const linkedInvoiceIds = new Set(sales.map(s => s.invoiceId).filter(Boolean) as string[]);
+    const extraFromUnlinked = invoices
+      .filter(inv => !linkedInvoiceIds.has(inv.id) && !isLegacySeedInvoice(inv))
+      .map(inv => ({
+        date: inv.date,
+        amount: Number(inv.total) || 0,
+        description: `Invoice #${inv.invoiceNumber}`,
+      }));
+    return [
+      ...sales.map(s => ({ date: s.date, amount: Number(s.amount) || 0, description: s.description || '' })),
+      ...extraFromUnlinked,
+    ];
+  }, [sales, invoices]);
+
+  const activeReportYear = new Date().getFullYear();
 
   const [activeTab, setActiveTab] = useState<'monthly' | 'yearly' | 'products'>('monthly');
 
@@ -35,21 +53,19 @@ export default function ReportsModule({ user }: ReportsModuleProps) {
     return `${symbol} ${val.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
   };
 
-  // 1. Calculate Monthly stats for 2026
+  // 1. Calculate Monthly stats for active year
   const monthlyChartData = useMemo(() => {
-    // Standard names for month coordinates
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const data = monthNames.map((name, idx) => ({
+    const data = monthNames.map((name) => ({
       name,
       Sales: 0,
       Expenses: 0,
       Profit: 0,
     }));
 
-    // Aggregate Sales of current active year (2026 is our simulated time)
-    sales.forEach(sale => {
+    effectiveSales.forEach(sale => {
       const d = new Date(sale.date);
-      if (d.getFullYear() === 2026) {
+      if (d.getFullYear() === activeReportYear) {
         const monthIndex = d.getMonth();
         if (monthIndex >= 0 && monthIndex < 12) {
           data[monthIndex].Sales += sale.amount;
@@ -57,10 +73,9 @@ export default function ReportsModule({ user }: ReportsModuleProps) {
       }
     });
 
-    // Aggregate Expenses
     expenses.forEach(exp => {
       const d = new Date(exp.date);
-      if (d.getFullYear() === 2026) {
+      if (d.getFullYear() === activeReportYear) {
         const monthIndex = d.getMonth();
         if (monthIndex >= 0 && monthIndex < 12) {
           data[monthIndex].Expenses += exp.amount;
@@ -68,24 +83,27 @@ export default function ReportsModule({ user }: ReportsModuleProps) {
       }
     });
 
-    // Compute net Profit index
     data.forEach(item => {
       item.Profit = item.Sales - item.Expenses;
     });
 
     return data;
-  }, [sales, expenses]);
+  }, [effectiveSales, expenses, activeReportYear]);
 
   // 2. Calculate Yearly statistics
   const yearlyChartData = useMemo(() => {
-    const years = ['2024', '2025', '2026'];
+    const years = [
+      String(activeReportYear - 2),
+      String(activeReportYear - 1),
+      String(activeReportYear),
+    ];
     const data = years.map(yr => ({
       name: yr,
       Sales: 0,
       Expenses: 0,
     }));
 
-    sales.forEach(sale => {
+    effectiveSales.forEach(sale => {
       const yrStr = new Date(sale.date).getFullYear().toString();
       const idx = data.findIndex(item => item.name === yrStr);
       if (idx !== -1) {
@@ -102,7 +120,7 @@ export default function ReportsModule({ user }: ReportsModuleProps) {
     });
 
     return data;
-  }, [sales, expenses]);
+  }, [effectiveSales, expenses, activeReportYear]);
 
   // 3. Products Sales volume performance tracker
   const productChartData = useMemo(() => {
