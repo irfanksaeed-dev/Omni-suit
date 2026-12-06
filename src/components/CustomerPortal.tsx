@@ -1,14 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Customer, UserTenant, Invoice } from '../types';
-import { getInvoices } from '../db';
+import { Customer, UserTenant, Invoice, Language } from '../types';
+import { getInvoices, getCustomerPayments, getCustomerReturns } from '../db';
 import { translations } from '../translations';
 import { FileText, LogOut, CheckCircle, Clock, DollarSign, Printer, Download, Globe, Coins, ShieldAlert, Award, MessageSquare, X, Share2, Link, Mail, Eye } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import FullScreenPdfPreview from './FullScreenPdfPreview';
-import { buildInvoicePdfDoc, createPdfPreviewPayload, PdfPreviewPayload, saveOrPreviewPdf, warmLogoCache } from '../utils/pdfExport';
+import { buildCustomerAccountStatementPdfDoc, buildInvoicePdfDoc, createPdfPreviewPayload, PdfPreviewPayload, safeStr, saveOrPreviewPdf, warmLogoCache } from '../utils/pdfExport';
+import { getPdfLabels } from '../utils/pdfI18n';
 import { cleanPhoneForWhatsApp, getDefaultPhoneCode } from '../utils/phone';
 import { getBaseAppUrl, copyTextToClipboard, openExternalLink } from '../utils/links';
 import { getCustomerAccessTimeSummary } from '../utils/accessTime';
+import { PWAInstallButton } from './PWAInstallButton';
 
 const bilingualTerms = {
   invoiceTitle: { en: 'TAX INVOICE', ar: 'فاتورة ضريبية مبسطة', ur: 'ٹیکس انوائس', bn: 'ট্যাক্স চালান (চালানপত্র)', hi: 'टैक्स इनवॉइस' },
@@ -228,26 +230,36 @@ export default function CustomerPortal({ customer, merchant, onSignOut, initialI
   };
 
   const [fullScreenPdfState, setFullScreenPdfState] = useState<{
-    invoice: Invoice;
+    invoice?: Invoice;
+    pdfLanguage: Language;
     payload: PdfPreviewPayload;
+    statementSummary?: {
+      title: string;
+      subtitle: string;
+      docRef: string;
+      totalBilled: number;
+      totalCredits: number;
+      netBalance: number;
+      onDownload: (langOverride?: Language) => void;
+    };
   } | null>(null);
 
   const openFullScreenPdfPreview = (inv: Invoice) => {
     try {
+      const initialLang: Language = receiptLang === 'both' ? (merchant.language || 'en') : receiptLang;
       const doc = buildInvoicePdfDoc({
         invoice: inv,
         tenant: merchant,
         customer,
         showLogo: true,
-        footerLeft: 'Page 1 | Invoice generated via secure customer portal.',
-        footerRight: 'Thank you for your trust we value your business.',
+        language: initialLang,
       });
       const payload = createPdfPreviewPayload(doc, `Invoice_${inv.invoiceNumber || inv.id || 'Document'}.pdf`);
       setFullScreenPdfState(prev => {
         if (prev?.payload.blobUrl) {
           try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
         }
-        return { invoice: inv, payload };
+        return { invoice: inv, pdfLanguage: initialLang, payload };
       });
     } catch (err) {
       console.error('Failed to open full screen PDF preview:', err);
@@ -263,19 +275,153 @@ export default function CustomerPortal({ customer, merchant, onSignOut, initialI
     });
   };
 
-  const generateInvoicePDF = (inv: Invoice) => {
+  const generateInvoicePDF = (inv: Invoice, langOverride?: Language) => {
     try {
+      const resolvedLang: Language = langOverride || (receiptLang === 'both' ? (merchant.language || 'en') : receiptLang);
       const doc = buildInvoicePdfDoc({
         invoice: inv,
         tenant: merchant,
         customer,
         showLogo: true,
-        footerLeft: 'Page 1 | Invoice generated via secure customer portal.',
-        footerRight: 'Thank you for your trust we value your business.',
+        language: resolvedLang,
       });
       saveOrPreviewPdf(doc, `Invoice_${inv.invoiceNumber || inv.id || 'Document'}.pdf`);
     } catch (err) {
       console.error('Failed to export invoice PDF format:', err);
+    }
+  };
+
+  const openCustomerStatementPdf = () => {
+    try {
+      const initialLang: Language = receiptLang === 'both' ? (merchant.language || 'en') : receiptLang;
+      const today = new Date().toISOString().split('T')[0];
+      const safeName = safeStr(customer.name, 'Customer').replace(/\s+/g, '_');
+      const filename = `Account_Statement_${safeName}_${today}.pdf`;
+      const custPays = getCustomerPayments(merchant.id, customer.id);
+      const custRets = getCustomerReturns(merchant.id, customer.id);
+      const doc = buildCustomerAccountStatementPdfDoc({
+        customer,
+        invoices,
+        customerPayments: custPays,
+        customerReturns: custRets,
+        tenant: merchant,
+        showLogo: true,
+        language: initialLang,
+      });
+      const payload = createPdfPreviewPayload(doc, filename);
+
+      const consumedInvIds = new Set<string>();
+      let stmtBilled = 0;
+      let stmtCredits = 0;
+      invoices
+        .filter(inv => inv.status !== 'normal')
+        .forEach(inv => {
+          consumedInvIds.add(inv.id);
+          const tot = Math.max(0, Number(inv.total) || 0);
+          stmtBilled += tot;
+          const hist = Array.isArray(inv.paymentHistory) ? inv.paymentHistory : [];
+          if (hist.length > 0) {
+            hist.forEach(inst => {
+              stmtCredits += Math.max(0, Number(inst.amount) || 0);
+            });
+          } else {
+            const paid = inv.amountPaid !== undefined ? Math.max(0, Number(inv.amountPaid) || 0) : inv.status === 'paid' ? tot : 0;
+            stmtCredits += paid;
+          }
+        });
+      custPays
+        .filter(p => !p.invoiceId || !consumedInvIds.has(p.invoiceId))
+        .forEach(p => {
+          stmtCredits += Math.max(0, Number(p.amount) || 0);
+        });
+      custRets.forEach(r => {
+        stmtCredits += Math.max(0, Number(r.totalAmount) || 0);
+      });
+
+      setFullScreenPdfState(prev => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+        }
+        return {
+          pdfLanguage: initialLang,
+          payload,
+          statementSummary: {
+            title: `${getPdfLabels(initialLang).customerStmtTitle} — ${customer.name}`,
+            subtitle: `${merchant.companyName || 'Account Statement'} • ${customer.id}`,
+            docRef: `${customer.id} (${today})`,
+            totalBilled: Math.round(stmtBilled * 100) / 100,
+            totalCredits: Math.round(stmtCredits * 100) / 100,
+            netBalance: Math.round((stmtBilled - stmtCredits) * 100) / 100,
+            onDownload: (langOverride?: Language) => {
+              const dlDoc = buildCustomerAccountStatementPdfDoc({
+                customer,
+                invoices,
+                customerPayments: getCustomerPayments(merchant.id, customer.id),
+                customerReturns: getCustomerReturns(merchant.id, customer.id),
+                tenant: merchant,
+                showLogo: true,
+                language: langOverride || initialLang,
+              });
+              saveOrPreviewPdf(dlDoc, filename);
+            },
+          },
+        };
+      });
+    } catch (err) {
+      console.error('Failed to open customer account statement PDF:', err);
+    }
+  };
+
+  const switchPortalPdfLanguage = (nextLang: Language) => {
+    if (!fullScreenPdfState) return;
+    try {
+      if (fullScreenPdfState.invoice) {
+        const doc = buildInvoicePdfDoc({
+          invoice: fullScreenPdfState.invoice,
+          tenant: merchant,
+          customer,
+          showLogo: true,
+          language: nextLang,
+        });
+        const nextPayload = createPdfPreviewPayload(doc, fullScreenPdfState.payload.filename);
+        setFullScreenPdfState(prev => {
+          if (!prev) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return { ...prev, pdfLanguage: nextLang, payload: nextPayload };
+        });
+      } else if (fullScreenPdfState.statementSummary) {
+        const custPays = getCustomerPayments(merchant.id, customer.id);
+        const custRets = getCustomerReturns(merchant.id, customer.id);
+        const doc = buildCustomerAccountStatementPdfDoc({
+          customer,
+          invoices,
+          customerPayments: custPays,
+          customerReturns: custRets,
+          tenant: merchant,
+          showLogo: true,
+          language: nextLang,
+        });
+        const nextPayload = createPdfPreviewPayload(doc, fullScreenPdfState.payload.filename);
+        setFullScreenPdfState(prev => {
+          if (!prev || !prev.statementSummary) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return {
+            ...prev,
+            pdfLanguage: nextLang,
+            payload: nextPayload,
+            statementSummary: {
+              ...prev.statementSummary,
+              title: `${getPdfLabels(nextLang).customerStmtTitle} — ${customer.name}`,
+            },
+          };
+        });
+      }
+    } catch (err) {
+      console.error('Failed to switch Portal PDF language:', err);
     }
   };
 
@@ -466,6 +612,7 @@ export default function CustomerPortal({ customer, merchant, onSignOut, initialI
               <Award className="w-3.5 h-3.5 text-violet-400" />
               {isDirectLinkVisit ? 'Direct Invoice Access' : 'Verified Client Profile'}
             </span>
+            <PWAInstallButton language={merchant.language} compact />
             <button 
               onClick={onSignOut}
               className="flex items-center gap-1.5 text-[11px] font-bold bg-slate-800 hover:bg-rose-600 hover:text-white text-slate-100 py-2 px-3.5 rounded-xl border border-slate-700 hover:border-rose-500 transition duration-200 cursor-pointer shrink-0"
@@ -525,21 +672,33 @@ export default function CustomerPortal({ customer, merchant, onSignOut, initialI
                 <p className="text-[11px] text-slate-300 mt-0.5">Below is a log of all transactions and legal invoices matching your customer domain profile database.</p>
               </div>
 
-              {/* Status query quick filters */}
-              <div className="bg-slate-950 p-1.5 rounded-xl border border-slate-800 flex gap-1">
-                {(['all', 'paid', 'unpaid'] as const).map(f => (
+              {/* Statement PDF + Status query quick filters */}
+              <div className="flex flex-wrap items-center gap-2">
+                {!isDirectLinkVisit && (
                   <button
-                    key={f}
-                    onClick={() => setFilter(f)}
-                    className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase transition cursor-pointer ${
-                      filter === f 
-                        ? 'bg-indigo-600 text-white shadow-md' 
-                        : 'text-slate-400 hover:text-white'
-                    }`}
+                    type="button"
+                    onClick={openCustomerStatementPdf}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] transition shadow-lg shadow-indigo-950/40 cursor-pointer"
                   >
-                    {f}
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>{merchant.language === 'ur' ? 'اکاؤنٹ اسٹیٹمنٹ PDF' : 'Account Statement PDF'}</span>
                   </button>
-                ))}
+                )}
+                <div className="bg-slate-950 p-1.5 rounded-xl border border-slate-800 flex gap-1">
+                  {(['all', 'paid', 'unpaid'] as const).map(f => (
+                    <button
+                      key={f}
+                      onClick={() => setFilter(f)}
+                      className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase transition cursor-pointer ${
+                        filter === f 
+                          ? 'bg-indigo-600 text-white shadow-md' 
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -996,7 +1155,36 @@ export default function CustomerPortal({ customer, merchant, onSignOut, initialI
       </AnimatePresence>
 
       {fullScreenPdfState && (() => {
+        if (fullScreenPdfState.statementSummary) {
+          const summary = fullScreenPdfState.statementSummary;
+          return (
+            <FullScreenPdfPreview
+              pdfPayload={fullScreenPdfState.payload}
+              title={summary.title}
+              subtitle={summary.subtitle}
+              language={merchant.language}
+              pdfLanguage={fullScreenPdfState.pdfLanguage}
+              onChangePdfLanguage={switchPortalPdfLanguage}
+              onBack={closeFullScreenPdfPreview}
+              onDownload={() => summary.onDownload(fullScreenPdfState.pdfLanguage)}
+              shareContext={{
+                documentType: 'customer',
+                invoiceNumber: summary.docRef,
+                customerName: customer.name || 'Customer',
+                customerPhone: customer.phone && !customer.phone.includes('unregistered') ? customer.phone : '',
+                customerEmail: customer.email || '',
+                companyName: merchant.companyName,
+                currency: merchant.currency,
+                totalFormatted: `${currencySymbol}${summary.totalBilled.toFixed(2)}`,
+                paidFormatted: `${currencySymbol}${summary.totalCredits.toFixed(2)}`,
+                balanceFormatted: `${currencySymbol}${Math.max(0, summary.netBalance).toFixed(2)}`,
+              }}
+            />
+          );
+        }
+
         const previewInv = fullScreenPdfState.invoice;
+        if (!previewInv) return null;
         const balDue = previewInv.status === 'normal'
           ? 0
           : (previewInv.balanceDue !== undefined ? previewInv.balanceDue : (previewInv.status === 'paid' ? 0 : previewInv.total));
@@ -1008,8 +1196,10 @@ export default function CustomerPortal({ customer, merchant, onSignOut, initialI
             title={`Invoice #${previewInv.invoiceNumber}`}
             subtitle={merchant.companyName}
             language={merchant.language}
+            pdfLanguage={fullScreenPdfState.pdfLanguage}
+            onChangePdfLanguage={switchPortalPdfLanguage}
             onBack={closeFullScreenPdfPreview}
-            onDownload={() => generateInvoicePDF(previewInv)}
+            onDownload={() => generateInvoicePDF(previewInv, fullScreenPdfState.pdfLanguage)}
             onPrint={selectedInvoice?.id === previewInv.id ? handlePrint : undefined}
             shareContext={{
               invoiceId: previewInv.id,

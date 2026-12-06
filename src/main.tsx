@@ -1,7 +1,24 @@
 import React, { Component, ErrorInfo, ReactNode, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e: Event) => {
+    e.preventDefault();
+    (window as unknown as { __deferredPWAInstallPrompt?: Event }).__deferredPWAInstallPrompt = e;
+  });
+
+  if ('serviceWorker' in navigator) {
+    registerSW({
+      immediate: true,
+      onRegisterError(err) {
+        console.warn('PWA service worker registration error:', err);
+      },
+    });
+  }
+}
 
 interface ErrorBoundaryProps {
   children?: ReactNode;

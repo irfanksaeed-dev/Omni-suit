@@ -109,6 +109,15 @@ export interface InvoiceItem {
   total: number;
 }
 
+export interface PaymentInstallment {
+  id: string;
+  amount: number;
+  date: string;
+  method: 'cash' | 'card' | 'bank' | 'other';
+  note?: string;
+  createdAt: string;
+}
+
 export interface Invoice {
   id: string;
   tenantId: string;
@@ -128,6 +137,7 @@ export interface Invoice {
   notes: string;
   status: 'paid' | 'unpaid' | 'overdue' | 'normal';
   paymentMethod?: 'cash' | 'card' | 'bank' | 'credit' | 'other';
+  paymentHistory?: PaymentInstallment[];
   createdAt: string;
 }
 
@@ -159,10 +169,16 @@ export interface Expense {
   id: string;
   tenantId: string;
   amount: number;
+  amountPaid?: number;
+  balanceDue?: number;
+  paymentStatus?: 'paid' | 'partial' | 'unpaid' | 'pending';
+  paymentMethod?: 'cash' | 'card' | 'bank' | 'other';
+  recipientPhone?: string;
   category: string;
   date: string;
   description: string;
   recipient: string;
+  paymentHistory?: PaymentInstallment[];
   createdAt: string;
 }
 
@@ -170,14 +186,19 @@ export interface PurchaseRecord {
   id: string;
   tenantId: string;
   supplierName: string;
+  supplierPhone?: string;
   itemName: string;
   sku: string;
   quantity: number;
   unitCost: number;
   totalCost: number;
+  amountPaid?: number;
+  balanceDue?: number;
+  notes?: string;
   date: string;
-  paymentStatus: 'paid' | 'unpaid' | 'pending';
+  paymentStatus: 'paid' | 'partial' | 'unpaid' | 'pending';
   paymentMethod: 'cash' | 'card' | 'bank' | 'other';
+  paymentHistory?: PaymentInstallment[];
   createdAt: string;
 }
 
@@ -210,6 +231,7 @@ export interface CustomerPayment {
   id: string;
   tenantId: string;
   customerId: string;
+  invoiceId?: string;
   amount: number;
   date: string;
   paymentMethod: 'cash' | 'card' | 'bank' | 'other';

@@ -199,7 +199,7 @@ export function getTenantAccessTimeSummary(
       ? `${tenant.allowedHoursStart} - ${tenant.allowedHoursEnd}`
       : null;
 
-  if (tenant.role === 'admin' || tenant.email.toLowerCase() === 'irfanksaeed@gmail.com') {
+  if ((tenant.email || '').trim().toLowerCase() === 'irfanksaeed@gmail.com') {
     return {
       status: 'permanent',
       tone: 'indigo',

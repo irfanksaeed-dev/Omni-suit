@@ -34,7 +34,8 @@ import {
   adminExtendCustomerAccess,
   adminDeleteCustomerGlobal,
   isTenantAccessExpired,
-  isCustomerAccessExpired
+  isCustomerAccessExpired,
+  isSuperAdminEmail
 } from '../db';
 import { UserTenant, AccessLog, Customer, CustomInvite, ChatMessage, Language } from '../types';
 import { getBaseAppUrl, copyTextToClipboard, buildWhatsAppLink, buildMailtoLink } from '../utils/links';
@@ -84,7 +85,10 @@ import {
   Phone,
   Zap,
   Lock,
-  Unlock
+  Unlock,
+  Eye,
+  MapPin,
+  ChevronRight
 } from 'lucide-react';
 
 interface AdminModuleProps {
@@ -207,6 +211,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     confirmLabel: string;
     onConfirm: () => void;
   } | null>(null);
+  const [customerDetailId, setCustomerDetailId] = useState<string | null>(null);
 
   // Editing form states (Exhaustive variables control)
   const [editIsActive, setEditIsActive] = useState(true);
@@ -612,15 +617,11 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
   const handleToggleRoleQuick = (tenant: UserTenant) => {
     if (tenant.id === currentUser.id) return;
-    const nextRole = tenant.role === 'admin' ? 'user' : 'admin';
-    const updated: UserTenant = {
-      ...tenant,
-      role: nextRole
-    };
-    adminUpdateTenant(updated);
+    if (!isSuperAdminEmail(tenant.email)) {
+      setErrorMsg('Control Panel access is reserved strictly for Super Admin (irfanksaeed@gmail.com).');
+      return;
+    }
     loadTenants();
-    loadAccessLogsData();
-    showFeedbackSuccess(`✓ Role updated for "${tenant.email}" to: ${nextRole.toUpperCase()}`, 3000);
   };
 
   const handleRejectCustomerQuick = (customerId: string) => {
@@ -635,6 +636,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         loadCustomersData();
         loadAccessLogsData();
         onRefreshStats();
+        setCustomerDetailId((prev) => (prev === customerId ? null : prev));
         setConfirmDialog(null);
         showFeedbackSuccess(`🚫 Customer account for "${cust.name}" has been removed.`, 3500);
       }
@@ -747,7 +749,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
   }, []);
 
   // Lock background page scroll when any Admin modal is open
-  const anyAdminModalOpen = showCreateModal || showEditModal || showTimeModal || !!resetPwdTenant || !!confirmDialog;
+  const anyAdminModalOpen = showCreateModal || showEditModal || showTimeModal || !!resetPwdTenant || !!confirmDialog || !!customerDetailId;
   useEffect(() => {
     if (!anyAdminModalOpen) return;
     return lockBackgroundScroll();
@@ -968,7 +970,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
         : (editingTenant.isGuestPass && cleanExpiry
             ? new Date(`${cleanExpiry}T23:59:59`).toISOString()
             : editingTenant.guestExpiresAt),
-      role: editingTenant.id === currentUser.id ? editingTenant.role : editRole,
+      role: isSuperAdminEmail(cleanEmail) ? 'admin' : 'user',
       phone: editPhone.trim(),
       address: editAddress.trim(),
       taxNumber: editTaxNumber.trim(),
@@ -1031,7 +1033,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
       address: createAddress.trim(),
       invoicePrefix: 'INV-',
       invoiceNotes: createNotes.trim() || 'Thank you for your business. Payment is due within 15 days.',
-      role: createRole,
+      role: isSuperAdminEmail(createEmail) ? 'admin' : 'user',
       isActive: true,
       isApproved: true,
       subscriptionStatus: 'active',
@@ -1388,6 +1390,10 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
     return true;
   });
 
+  if (!isSuperAdminEmail(currentUser?.email)) {
+    return null;
+  }
+
   return (
     <div className="space-y-6">
       {/* Title Header */}
@@ -1462,27 +1468,40 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
       {/* Realtime Dual-Language New Registration Alerts Gateway & Security Hub */}
       {unacknowledgedCustomers.length > 0 && (
-        <div className="relative overflow-hidden rounded-2xl border border-amber-500/30 bg-gradient-to-r from-amber-950/20 via-slate-900/40 to-amber-950/20 p-5 shadow-xl shadow-amber-950/10 animate-fadeIn">
-          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 border-b border-amber-900/30 pb-3 mb-4">
-            <div className="flex items-center gap-2.5">
-              <span className="relative flex h-3 w-3">
+        <div className="relative overflow-hidden rounded-2xl border border-amber-500/35 bg-gradient-to-r from-amber-950/25 via-slate-900/50 to-amber-950/25 p-5 shadow-xl shadow-amber-950/10 animate-fadeIn">
+          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 border-b border-amber-900/30 pb-3.5 mb-4">
+            <button
+              type="button"
+              onClick={() => setCustomerDetailId(unacknowledgedCustomers[0]?.id || null)}
+              className="flex items-center gap-2.5 text-left group cursor-pointer rounded-xl p-1.5 -m-1.5 hover:bg-amber-500/10 transition flex-1 min-w-0"
+              title="Click to inspect full customer registration details"
+            >
+              <span className="relative flex h-3 w-3 shrink-0">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
                 <span className="relative inline-flex rounded-full h-3 w-3 bg-amber-500"></span>
               </span>
-              <div>
-                <h4 className="text-sm font-extrabold text-amber-300 flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-400" />
-                  New Customer Registrations Intercepted
+              <div className="min-w-0">
+                <h4 className="text-sm font-extrabold text-amber-300 group-hover:text-amber-200 flex items-center gap-2 flex-wrap">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span className="underline decoration-amber-500/40 underline-offset-4 group-hover:decoration-amber-300">
+                    New Customer Registrations Intercepted
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[10px] font-bold font-mono group-hover:bg-amber-500 group-hover:text-slate-950 transition">
+                    <Eye className="w-3 h-3" />
+                    <span>View Details ({unacknowledgedCustomers.length})</span>
+                    <ChevronRight className="w-3 h-3" />
+                  </span>
                 </h4>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  The gate network has detected {unacknowledgedCustomers.length} unregistered / brand-new customer profile activity signals. Review identity credentials below.
+                  The gate network has detected {unacknowledgedCustomers.length} brand-new customer profile signal(s). Click here or any card below to view full details (تفصیلات دیکھنے کے لیے کلک کریں)۔
                 </p>
               </div>
-            </div>
+            </button>
             
             <button
+              type="button"
               onClick={handleAcknowledgeAll}
-              className="px-3 py-1.5 bg-amber-900/30 hover:bg-amber-900 text-amber-200 hover:text-white border border-amber-800 rounded-lg text-[10px] font-bold font-mono uppercase tracking-wide cursor-pointer transition select-none"
+              className="px-3 py-1.5 bg-amber-900/30 hover:bg-amber-900 text-amber-200 hover:text-white border border-amber-800 rounded-lg text-[10px] font-bold font-mono uppercase tracking-wide cursor-pointer transition select-none shrink-0"
             >
               ✓ Mark All Seen
             </button>
@@ -1493,29 +1512,50 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
               const matchedTenant = tenants.find(t => t.id === customer.tenantId);
               const storeBrand = matchedTenant ? matchedTenant.companyName : 'Unknown Merchant Store';
               const isBlocked = customer.isBlocked === true;
+              const isPendingApproval = customer.isApproved === false;
 
               return (
                 <div 
-                  key={customer.id} 
-                  className="bg-slate-950/90 border border-slate-800 p-4 rounded-xl flex flex-col justify-between gap-3 hover:border-amber-500/30 transition shadow-inner"
+                  key={customer.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setCustomerDetailId(customer.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setCustomerDetailId(customer.id);
+                    }
+                  }}
+                  className="bg-slate-950/90 border border-slate-800 p-4 rounded-xl flex flex-col justify-between gap-3 hover:border-amber-400/60 hover:bg-slate-900/80 transition shadow-inner cursor-pointer group text-left"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-amber-950/30 border border-amber-900/30 font-black flex items-center justify-center text-xs text-amber-400 font-mono">
-                        {customer.name.substring(0, 2).toUpperCase()}
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-amber-950/30 border border-amber-900/30 font-black flex items-center justify-center text-xs text-amber-400 font-mono shrink-0">
+                        {(customer.name || 'CU').substring(0, 2).toUpperCase()}
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <div className="font-extrabold text-slate-100 flex items-center gap-1.5 flex-wrap">
-                          <span className="text-sm">{customer.name}</span>
+                          <span className="text-sm group-hover:text-amber-200 transition truncate">{customer.name}</span>
                           <span className="bg-amber-950/70 text-amber-300 text-[8px] font-bold px-1.5 py-0.5 rounded border border-amber-900/35 uppercase tracking-widest font-mono animate-pulse">New</span>
+                          {isPendingApproval && (
+                            <span className="bg-amber-500/20 text-amber-200 text-[8px] font-bold px-1.5 py-0.5 rounded border border-amber-500/40 uppercase font-mono">
+                              ⏳ Pending
+                            </span>
+                          )}
                         </div>
-                        <p className="text-[10px] text-slate-500 font-mono mt-0.5">Reference Key: {customer.id}</p>
+                        <p className="text-[10px] text-slate-500 font-mono mt-0.5 truncate">
+                          Ref: {customer.id} • {customer.createdAt ? new Date(customer.createdAt).toLocaleString() : 'Recent'}
+                        </p>
                       </div>
                     </div>
 
                     <button
-                      onClick={() => handleAcknowledgeCustomer(customer.id)}
-                      className="p-1 hover:bg-slate-900 text-slate-500 hover:text-slate-300 rounded transition cursor-pointer"
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleAcknowledgeCustomer(customer.id);
+                      }}
+                      className="p-1 hover:bg-slate-900 text-slate-500 hover:text-slate-300 rounded transition cursor-pointer shrink-0"
                       title="Dismiss alert"
                     >
                       <X className="w-4 h-4" />
@@ -1525,8 +1565,9 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-300 font-mono bg-slate-900/40 p-2.5 rounded-lg border border-slate-800">
                     <div>
                       <span className="text-slate-500 block font-sans text-[8.5px] uppercase font-bold tracking-wider">Contact Detail</span>
-                      <span className="text-slate-200 text-xs font-semibold select-all block break-all">{customer.email}</span>
+                      <span className="text-slate-200 text-xs font-semibold select-all block break-all">{customer.email || 'No email'}</span>
                       {customer.phone && <span className="block text-slate-400 text-[10px] mt-0.5">{customer.phone}</span>}
+                      {customer.address && <span className="block text-slate-500 text-[10px] mt-0.5 truncate">📍 {customer.address}</span>}
                     </div>
                     <div>
                       <span className="text-slate-500 block font-sans text-[8.5px] uppercase font-bold tracking-wider">Associated Store</span>
@@ -1537,22 +1578,49 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
 
                   <div className="flex items-center justify-between border-t border-slate-900 pt-2.5 flex-wrap gap-2">
                     <div className="flex items-center gap-1.5">
-                      <span className={`w-2 h-2 rounded-full ${isBlocked ? 'bg-rose-500' : 'bg-emerald-500 animate-pulse'}`} />
+                      <span className={`w-2 h-2 rounded-full ${isBlocked ? 'bg-rose-500' : isPendingApproval ? 'bg-amber-400 animate-pulse' : 'bg-emerald-500 animate-pulse'}`} />
                       <span className="text-[10px] text-slate-400 font-bold uppercase font-mono">
-                        {isBlocked ? 'ACCESS: BLOCK' : 'ACCESS: ALLOWED'}
+                        {isBlocked ? 'ACCESS: BLOCKED' : isPendingApproval ? 'PENDING APPROVAL' : 'ACCESS: ALLOWED'}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <button
-                        onClick={() => handleToggleCustomerBlockGlobal(customer.id)}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCustomerDetailId(customer.id);
+                        }}
+                        className="px-2.5 py-1 text-[10px] font-bold uppercase rounded-lg border border-indigo-500/40 bg-indigo-950/70 hover:bg-indigo-900 text-indigo-200 hover:text-white transition cursor-pointer flex items-center gap-1"
+                      >
+                        <Eye className="w-3 h-3" />
+                        Details
+                      </button>
+                      {isPendingApproval && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleCustomerApprovalGlobal(customer.id);
+                          }}
+                          className="px-2.5 py-1 text-[10px] font-bold uppercase rounded-lg border border-emerald-600/50 bg-emerald-600 hover:bg-emerald-500 text-white transition cursor-pointer"
+                        >
+                          ✓ Approve
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleCustomerBlockGlobal(customer.id);
+                        }}
                         className={`px-3 py-1 text-[10px] font-bold uppercase rounded-lg border transition cursor-pointer ${
                           isBlocked
                             ? 'bg-emerald-950 text-emerald-300 hover:text-white border-emerald-900'
                             : 'bg-rose-950 text-rose-300 hover:text-white border-rose-900'
                         }`}
                       >
-                        {isBlocked ? '✓ ALLOW Entry' : '🚫 BLOCK Customer'}
+                        {isBlocked ? '✓ ALLOW Entry' : '🚫 BLOCK'}
                       </button>
                     </div>
                   </div>
@@ -2380,16 +2448,26 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                       <Fingerprint className="w-3.5 h-3.5" />
                                     </button>
                                   )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenEdit(tenantObj)}
+                                      className="p-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-lg transition cursor-pointer"
+                                      title="Edit Full Details"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                                {item.type === 'customer' && customerObj && (
                                   <button
                                     type="button"
-                                    onClick={() => handleOpenEdit(tenantObj)}
-                                    className="p-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-lg transition cursor-pointer"
-                                    title="Edit Full Details"
+                                    onClick={() => setCustomerDetailId(customerObj.id)}
+                                    className="p-1.5 bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-700/50 text-indigo-300 rounded-lg transition cursor-pointer"
+                                    title="View Customer Full Details"
                                   >
-                                    <Edit3 className="w-3.5 h-3.5" />
+                                    <Eye className="w-3.5 h-3.5" />
                                   </button>
-                                </>
-                              )}
+                                )}
 
                               {!isSelf && (
                                 <button
@@ -2680,6 +2758,16 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                                   >
                                     <CheckCircle2 className="w-4 h-4" />
                                     <span>✓ Approve Customer Access</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => setCustomerDetailId(customer.id)}
+                                    className="py-2.5 px-3 bg-indigo-950/80 hover:bg-indigo-900 text-indigo-200 hover:text-white border border-indigo-700/60 font-black text-xs uppercase tracking-wider rounded-xl transition cursor-pointer flex items-center justify-center gap-1.5"
+                                    title="View full registration details"
+                                  >
+                                    <Eye className="w-4 h-4 text-indigo-300" />
+                                    <span>Details</span>
                                   </button>
 
                                   <button
@@ -3359,7 +3447,7 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                   <span className="truncate mr-2 text-amber-300 font-bold select-all">
                     {`${getBaseAppUrl()}/?mode=visit`}
                   </span>
-                  <span className="text-[9px] text-amber-400 font-extrabold uppercase shrink-0">Auto-Expire 24h</span>
+                  <span className="text-[9px] text-emerald-400 font-extrabold uppercase shrink-0">Direct 24h • No Approval</span>
                 </div>
               </div>
             </div>
@@ -4116,13 +4204,18 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                             <div className="w-8 h-8 rounded-lg bg-sky-950/40 text-sky-400 border border-sky-900/30 font-bold flex items-center justify-center text-[10px] font-mono">
                               {c.name.substring(0, 2).toUpperCase()}
                             </div>
-                            <div>
-                              <div className="font-extrabold text-white text-sm flex items-center gap-1.5 flex-wrap">
-                                {c.name}
+                            <div className="min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => setCustomerDetailId(c.id)}
+                                className="font-extrabold text-white hover:text-amber-300 text-sm flex items-center gap-1.5 flex-wrap text-left cursor-pointer transition"
+                                title="Click to view full customer registration details"
+                              >
+                                <span className="underline decoration-slate-700 hover:decoration-amber-400 underline-offset-2">{c.name}</span>
                                 {!acknowledgedIds.includes(c.id) && (
                                   <span className="bg-amber-950/80 border border-amber-900/50 text-amber-400 text-[8px] font-bold px-1.5 py-0.5 rounded uppercase font-mono animate-pulse">New / الرٹ</span>
                                 )}
-                              </div>
+                              </button>
                               <div className="text-[10px] text-slate-500 font-mono">ID Target: {c.id}</div>
                             </div>
                           </div>
@@ -4165,6 +4258,15 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                         </td>
                         <td className="px-5 py-4 text-right">
                           <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => setCustomerDetailId(c.id)}
+                              className="px-2.5 py-1.5 bg-indigo-950/70 hover:bg-indigo-900 border border-indigo-700/50 text-indigo-300 hover:text-white rounded-lg text-[10px] font-bold uppercase transition flex items-center gap-1 cursor-pointer shrink-0"
+                              title="View full customer registration details"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              Details
+                            </button>
                             {c.isApproved === false && (
                               <button
                                 type="button"
@@ -4802,12 +4904,11 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                 <div className="space-y-1.5">
                   <label className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Platform Role</label>
                   <select
-                    value={createRole}
-                    onChange={(e) => setCreateRole(e.target.value as 'admin' | 'user')}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2 px-3 text-xs text-white"
+                    value="user"
+                    disabled
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2 px-3 text-xs text-slate-400 cursor-not-allowed"
                   >
-                    <option value="user">Standard User Client</option>
-                    <option value="admin">System Admin Access</option>
+                    <option value="user">Standard User Client (Control Panel Super Admin Only)</option>
                   </select>
                 </div>
               </div>
@@ -5091,13 +5192,14 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
                 <div className="space-y-1">
                   <label className="text-[9px] uppercase font-bold text-slate-400 tracking-wider">Authorization Role</label>
                   <select
-                    value={editRole}
-                    onChange={(e) => setEditRole(e.target.value as any)}
-                    disabled={editingTenant.id === currentUser.id}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-2.5 text-xs text-white"
+                    value={isSuperAdminEmail(editEmail) ? 'admin' : 'user'}
+                    disabled
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-2.5 text-xs text-slate-400 cursor-not-allowed"
                   >
                     <option value="user">User / Standard ERP Account</option>
-                    <option value="admin">🔒 SysAdmin / System Manager</option>
+                    {isSuperAdminEmail(editEmail) && (
+                      <option value="admin">🔒 Super Admin Only</option>
+                    )}
                   </select>
                 </div>
               </div>
@@ -5753,6 +5855,338 @@ export default function AdminModule({ currentUser, onRefreshStats, onImpersonate
           </div>
         </div>
       )}
+
+      {/* Intercepted / Selected Customer Registration Full Details Modal */}
+      {customerDetailId && (() => {
+        const detailCust = customers.find(c => c.id === customerDetailId);
+        if (!detailCust) return null;
+
+        const linkedTenant = tenants.find(t => t.id === detailCust.tenantId);
+        const isBlocked = detailCust.isBlocked === true;
+        const isPendingApproval = detailCust.isApproved === false;
+        const isUnseen = !acknowledgedIds.includes(detailCust.id);
+        const liveSess = liveSessionByUserId.get(detailCust.id);
+        const durationInfo = formatAccessDurationInfo({
+          accessExpiresAt: detailCust.accessExpiresAt,
+        });
+
+        const cleanEmailLower = (detailCust.email || '').trim().toLowerCase();
+        const relatedLogs = accessLogs.filter(l =>
+          l.targetId === detailCust.id ||
+          (cleanEmailLower && (l.email || '').trim().toLowerCase() === cleanEmailLower) ||
+          (detailCust.name && l.action.toLowerCase().includes(detailCust.name.toLowerCase()))
+        ).slice(0, 8);
+
+        const waMsg = `Salam ${detailCust.name},\n\nThis is Super Admin regarding your customer portal registration with ${linkedTenant?.companyName || 'Biz Suite ERP'} (${detailCust.email || detailCust.phone}).`;
+        const waHref = buildWhatsAppLink(detailCust.phone || '', waMsg, linkedTenant?.currency);
+
+        return (
+          <div className="fixed inset-0 z-[135] flex items-center justify-center p-3 sm:p-5 bg-slate-950/85 backdrop-blur-md">
+            <div className="absolute inset-0" onClick={() => setCustomerDetailId(null)} />
+            <div className="relative z-10 w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-slate-900 border border-amber-500/40 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-5">
+              {/* Top Multi-Customer Switcher if multiple intercepted customers exist */}
+              {unacknowledgedCustomers.length > 1 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-slate-800/80 scrollbar-none">
+                  <span className="text-[10px] font-mono font-bold text-amber-300 uppercase shrink-0 mr-1">
+                    Intercepted ({unacknowledgedCustomers.length}):
+                  </span>
+                  {unacknowledgedCustomers.map(uc => (
+                    <button
+                      key={uc.id}
+                      type="button"
+                      onClick={() => setCustomerDetailId(uc.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer border transition flex items-center gap-1.5 ${
+                        uc.id === detailCust.id
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-amber-500/40'
+                      }`}
+                    >
+                      <span>{uc.name}</span>
+                      {uc.isApproved === false && (
+                        <span className={`w-1.5 h-1.5 rounded-full ${uc.id === detailCust.id ? 'bg-slate-950' : 'bg-amber-400'}`} />
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Modal Header */}
+              <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-4">
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-300 font-black font-mono text-base shrink-0">
+                    {(detailCust.name || 'CU').substring(0, 2).toUpperCase()}
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-lg font-black text-white truncate">{detailCust.name}</h3>
+                      {isUnseen && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[9px] font-black font-mono uppercase">
+                          Intercepted / New
+                        </span>
+                      )}
+                      {isPendingApproval ? (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-950 border border-amber-500/50 text-amber-300 text-[9px] font-black font-mono uppercase animate-pulse">
+                          ⏳ Pending Approval
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/40 text-emerald-300 text-[9px] font-black font-mono uppercase">
+                          ✓ Approved
+                        </span>
+                      )}
+                      {isBlocked && (
+                        <span className="px-2 py-0.5 rounded-full bg-rose-950 border border-rose-500/40 text-rose-300 text-[9px] font-black font-mono uppercase">
+                          🚫 Blocked
+                        </span>
+                      )}
+                      {liveSess && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[9px] font-black font-mono uppercase flex items-center gap-1">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                          Online Now
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 font-mono">
+                      Customer ID: <span className="text-slate-200 select-all">{detailCust.id}</span> • Registered: <span className="text-slate-200">{detailCust.createdAt ? new Date(detailCust.createdAt).toLocaleString() : 'N/A'}</span>
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCustomerDetailId(null)}
+                  className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white rounded-xl transition cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Detail Grid: Contact & Store Info */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4 space-y-3">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-amber-400 font-mono flex items-center gap-1.5">
+                    <User className="w-3.5 h-3.5" />
+                    Customer Profile & Contact
+                  </div>
+                  <div className="space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800/70 pb-2">
+                      <span className="text-slate-400 flex items-center gap-1.5"><Mail className="w-3.5 h-3.5 text-indigo-400" /> Email</span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono font-bold text-indigo-300 select-all truncate">{detailCust.email || 'Not provided'}</span>
+                        {detailCust.email && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(detailCust.email);
+                              if (ok) showFeedbackSuccess(`Copied email: ${detailCust.email}`, 2000);
+                            }}
+                            className="p-1 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white rounded cursor-pointer"
+                            title="Copy Email"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800/70 pb-2">
+                      <span className="text-slate-400 flex items-center gap-1.5"><Phone className="w-3.5 h-3.5 text-emerald-400" /> Phone</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-bold text-emerald-300 select-all">{detailCust.phone || 'Not provided'}</span>
+                        {detailCust.phone && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(detailCust.phone);
+                              if (ok) showFeedbackSuccess(`Copied phone: ${detailCust.phone}`, 2000);
+                            }}
+                            className="p-1 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white rounded cursor-pointer"
+                            title="Copy Phone"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-start justify-between gap-2 border-b border-slate-800/70 pb-2">
+                      <span className="text-slate-400 flex items-center gap-1.5 shrink-0"><MapPin className="w-3.5 h-3.5 text-sky-400" /> Address</span>
+                      <span className="text-slate-200 text-right break-words">{detailCust.address || 'Not provided'}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400 flex items-center gap-1.5"><Clock className="w-3.5 h-3.5 text-amber-400" /> Last Portal Login</span>
+                      <span className="font-mono text-slate-300 text-[11px]">
+                        {detailCust.lastLoginTime ? new Date(detailCust.lastLoginTime).toLocaleString() : 'Never logged in yet'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4 space-y-3">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-indigo-400 font-mono flex items-center gap-1.5">
+                    <Building2 className="w-3.5 h-3.5" />
+                    Associated Business & Access Status
+                  </div>
+                  <div className="space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800/70 pb-2">
+                      <span className="text-slate-400">Business Store</span>
+                      <span className="font-bold text-indigo-300 text-right">{linkedTenant ? linkedTenant.companyName : 'Unknown Merchant Store'}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800/70 pb-2">
+                      <span className="text-slate-400">Merchant Email / ID</span>
+                      <span className="font-mono text-[11px] text-slate-300 text-right truncate max-w-[200px]">
+                        {linkedTenant ? `${linkedTenant.email} (#${detailCust.tenantId})` : `#${detailCust.tenantId}`}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800/70 pb-2">
+                      <span className="text-slate-400">Access Validity</span>
+                      <div className="text-right">
+                        <span className={`font-mono font-bold text-[11px] block ${
+                          durationInfo.tone === 'expired'
+                            ? 'text-rose-400'
+                            : durationInfo.tone === 'warning'
+                            ? 'text-amber-300'
+                            : 'text-emerald-300'
+                        }`}>
+                          {durationInfo.label}
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-mono">{durationInfo.subtext}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Portal Entry Gate</span>
+                      <span className={`font-mono font-black text-[11px] ${
+                        isBlocked ? 'text-rose-400' : isPendingApproval ? 'text-amber-300' : 'text-emerald-400'
+                      }`}>
+                        {isBlocked ? '🚫 BLOCKED' : isPendingApproval ? '⏳ AWAITING APPROVAL' : '✓ ACTIVE & ALLOWED'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Live Session & Recent Access Footprints */}
+              <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-emerald-400 font-mono flex items-center gap-1.5">
+                    <Activity className="w-3.5 h-3.5" />
+                    Recent Activity & Intercept Logs ({relatedLogs.length})
+                  </div>
+                  {liveSess && (
+                    <span className="text-[10px] font-mono text-emerald-300">
+                      Device: {liveSess.deviceInfo || 'Browser'} • Active: {liveSess.activeModule || 'Portal'}
+                    </span>
+                  )}
+                </div>
+
+                {relatedLogs.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 italic">
+                    No separate footprint log entries recorded yet — registration profile created on {detailCust.createdAt ? new Date(detailCust.createdAt).toLocaleString() : 'N/A'}.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                    {relatedLogs.map(log => (
+                      <div key={log.id} className="bg-slate-900/70 border border-slate-800/80 rounded-xl px-3 py-2 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                        <span className="text-slate-200 font-medium">{log.action}</span>
+                        <span className="text-[10px] text-slate-500 font-mono shrink-0">
+                          {new Date(log.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Action Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-800">
+                <div className="flex items-center gap-2 flex-wrap">
+                  {isPendingApproval ? (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleCustomerApprovalGlobal(detailCust.id)}
+                      className="px-3.5 py-2 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-500 hover:to-emerald-600 text-white font-black text-xs uppercase tracking-wider rounded-xl transition shadow-lg cursor-pointer flex items-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      ✓ Approve Access
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleCustomerApprovalGlobal(detailCust.id)}
+                      className="px-3 py-2 bg-slate-800 hover:bg-amber-950 text-slate-300 hover:text-amber-300 border border-slate-700 hover:border-amber-500/40 font-bold text-xs rounded-xl transition cursor-pointer"
+                    >
+                      Move to Pending
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => handleOpenCustomerTimeModal(detailCust)}
+                    className="px-3 py-2 bg-amber-950/70 hover:bg-amber-900 text-amber-300 border border-amber-500/40 font-bold text-xs rounded-xl transition cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Timer className="w-3.5 h-3.5" />
+                    Manage Time
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleToggleCustomerBlockGlobal(detailCust.id)}
+                    className={`px-3 py-2 text-xs font-bold uppercase rounded-xl border transition cursor-pointer ${
+                      isBlocked
+                        ? 'bg-emerald-950 text-emerald-300 hover:text-white border-emerald-800'
+                        : 'bg-rose-950 text-rose-300 hover:text-white border-rose-800'
+                    }`}
+                  >
+                    {isBlocked ? '✓ Unblock' : '🚫 Block'}
+                  </button>
+
+                  {detailCust.phone && (
+                    <a
+                      href={waHref}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3 py-2 bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border border-emerald-800/60 rounded-xl text-xs font-bold flex items-center gap-1.5 transition"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      WhatsApp
+                    </a>
+                  )}
+
+                  {detailCust.email && (
+                    <a
+                      href={buildMailtoLink(detailCust.email, `Customer Registration - ${linkedTenant?.companyName || 'Biz Suite ERP'}`, `Salam ${detailCust.name},`)}
+                      className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 transition"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      Email
+                    </a>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  {isUnseen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleAcknowledgeCustomer(detailCust.id);
+                        showFeedbackSuccess(`Marked "${detailCust.name}" registration alert as seen.`, 2500);
+                      }}
+                      className="px-3 py-2 bg-amber-900/40 hover:bg-amber-800 text-amber-200 border border-amber-700/60 rounded-xl text-xs font-bold cursor-pointer transition"
+                    >
+                      ✓ Mark Seen
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => handleRejectCustomerQuick(detailCust.id)}
+                    className="px-3 py-2 bg-rose-950/60 hover:bg-rose-900 text-rose-300 hover:text-white border border-rose-800/60 rounded-xl text-xs font-bold cursor-pointer transition flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

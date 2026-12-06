@@ -1,23 +1,34 @@
 import React, { useState, useEffect } from 'react';
-import { UserTenant, DashboardStats, Language } from '../types';
+import { UserTenant, DashboardStats, Language, Invoice } from '../types';
 import { translations, currencySymbols } from '../translations';
 import { 
   TrendingUp, TrendingDown, DollarSign, Users, AlertTriangle, FileText, PlusCircle, 
   ShoppingBag, Share2, Copy, Check, ExternalLink, ShieldCheck, RefreshCw,
-  X, Search, Calendar, Briefcase, Award, Eye, Clock
+  X, Search, Calendar, Briefcase, Award, Eye, Clock, Wallet
 } from 'lucide-react';
 import { 
   getDashboardStats, getSales, getInvoices, getProducts, resetTenantDataAsync,
-  getExpenses, getCustomers, getPurchases, isLegacySeedInvoice
+  getExpenses, getCustomers, getPurchases, getCustomerReturns, isLegacySeedInvoice,
+  recordInvoicePartialPayment, pushServerSync
 } from '../db';
 import { motion } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
+import FullScreenPdfPreview from './FullScreenPdfPreview';
 import { getTenantAccessTimeSummary } from '../utils/accessTime';
+import {
+  buildDashboardProfitLossPdfDoc,
+  createPdfPreviewPayload,
+  PdfPreviewPayload,
+  saveOrPreviewPdf,
+  warmLogoCache,
+} from '../utils/pdfExport';
+import { getPdfLabels } from '../utils/pdfI18n';
 
 interface DashboardProps {
   user: UserTenant;
   stats: DashboardStats;
   onNavigate: (module: string) => void;
+  onRefreshStats?: () => void;
   language?: Language;
   onOpenProfitLossAdvisor?: () => void;
   isPlAdvisorDisabled?: boolean;
@@ -27,6 +38,7 @@ export default function Dashboard({
   user,
   stats,
   onNavigate,
+  onRefreshStats,
   language,
   onOpenProfitLossAdvisor,
   isPlAdvisorDisabled = false,
@@ -54,10 +66,188 @@ export default function Dashboard({
     data: any;
   } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [, setLocalRefreshTick] = useState(0);
+  const [quickPayState, setQuickPayState] = useState<{
+    invoice: Invoice;
+    amountInput: string;
+    method: 'cash' | 'bank' | 'card' | 'other';
+    date: string;
+    note: string;
+    error?: string;
+  } | null>(null);
+  const [dashboardPdfState, setDashboardPdfState] = useState<{
+    payload: PdfPreviewPayload;
+    pdfLanguage: Language;
+    title: string;
+    subtitle: string;
+    totalSalesFormatted: string;
+    totalExpensesFormatted: string;
+    netProfitFormatted: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (user.logoUrl) {
+      void warmLogoCache(user.logoUrl);
+    }
+  }, [user.logoUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (dashboardPdfState?.payload.blobUrl) {
+        try {
+          URL.revokeObjectURL(dashboardPdfState.payload.blobUrl);
+        } catch {}
+      }
+    };
+  }, [dashboardPdfState]);
+
+  const buildFreshDashboardPdfDoc = (langOverride?: Language) => {
+    const latestStats = getDashboardStats(user.id);
+    const latestSales = getSales(user.id);
+    const latestInvoices = getInvoices(user.id);
+    const latestExpenses = getExpenses(user.id);
+    const latestPurchases = getPurchases(user.id);
+    const latestProducts = getProducts(user.id);
+    const latestCustomers = getCustomers(user.id);
+    const latestReturns = getCustomerReturns(user.id);
+    const resolvedLang = langOverride || activeLang;
+
+    const doc = buildDashboardProfitLossPdfDoc({
+      tenant: user,
+      stats: latestStats,
+      sales: latestSales,
+      invoices: latestInvoices,
+      expenses: latestExpenses,
+      purchases: latestPurchases,
+      products: latestProducts,
+      customers: latestCustomers,
+      customerReturns: latestReturns,
+      showLogo: true,
+      language: resolvedLang,
+    });
+
+    return { doc, latestStats };
+  };
+
+  const openDashboardProfitLossPdf = () => {
+    try {
+      const { doc, latestStats } = buildFreshDashboardPdfDoc(activeLang);
+      const dateTag = new Date().toISOString().split('T')[0];
+      const payload = createPdfPreviewPayload(doc, `Dashboard_Profit_Loss_${dateTag}.pdf`);
+      const netProfit = Number(latestStats.profit) || 0;
+      const profitSign = netProfit < -0.01 ? '-' : netProfit > 0.01 ? '+' : '';
+      const profitLabel = netProfit < -0.01 ? 'Loss' : netProfit > 0.01 ? 'Profit' : 'Break-Even';
+
+      setDashboardPdfState((prev) => {
+        if (prev?.payload.blobUrl) {
+          try {
+            URL.revokeObjectURL(prev.payload.blobUrl);
+          } catch {}
+        }
+        return {
+          payload,
+          pdfLanguage: activeLang,
+          title: `${getPdfLabels(activeLang).pnlTitle} PDF`,
+          subtitle: `${user.companyName} • Net ${profitLabel}: ${profitSign}${formatMoney(Math.abs(netProfit))}`,
+          totalSalesFormatted: formatMoney(Number(latestStats.totalSales) || 0),
+          totalExpensesFormatted: formatMoney(Number(latestStats.totalExpenses) || 0),
+          netProfitFormatted: `${profitSign}${formatMoney(Math.abs(netProfit))}`,
+        };
+      });
+    } catch (err) {
+      console.error('Failed to generate Dashboard Profit & Loss PDF:', err);
+    }
+  };
+
+  const switchDashboardPdfLanguage = (nextLang: Language) => {
+    if (!dashboardPdfState) return;
+    try {
+      const { doc } = buildFreshDashboardPdfDoc(nextLang);
+      const nextPayload = createPdfPreviewPayload(doc, dashboardPdfState.payload.filename);
+      setDashboardPdfState((prev) => {
+        if (!prev) return null;
+        if (prev.payload.blobUrl) {
+          try {
+            URL.revokeObjectURL(prev.payload.blobUrl);
+          } catch {}
+        }
+        return {
+          ...prev,
+          payload: nextPayload,
+          pdfLanguage: nextLang,
+          title: `${getPdfLabels(nextLang).pnlTitle} PDF`,
+        };
+      });
+    } catch (err) {
+      console.error('Failed to switch Dashboard PDF language:', err);
+    }
+  };
+
+  const closeDashboardProfitLossPdf = () => {
+    setDashboardPdfState((prev) => {
+      if (prev?.payload.blobUrl) {
+        try {
+          URL.revokeObjectURL(prev.payload.blobUrl);
+        } catch {}
+      }
+      return null;
+    });
+  };
 
   const openDetailModal = (type: 'sale' | 'invoice' | 'product' | 'kpi_sales' | 'kpi_expenses' | 'kpi_profit' | 'kpi_customers' | 'kpi_receivables' | 'best_seller', data: any) => {
     setSearchQuery('');
     setDetailModal({ type, data });
+  };
+
+  const openQuickPay = (inv: Invoice) => {
+    const preferredMethod =
+      inv.paymentMethod === 'cash' || inv.paymentMethod === 'bank' || inv.paymentMethod === 'card' || inv.paymentMethod === 'other'
+        ? inv.paymentMethod
+        : 'cash';
+    setQuickPayState({
+      invoice: inv,
+      amountInput: '',
+      method: preferredMethod,
+      date: new Date().toISOString().split('T')[0],
+      note: '',
+    });
+  };
+
+  const handleQuickPaySubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickPayState) return;
+    const inv = quickPayState.invoice;
+    const total = Math.max(0, Number(inv.total) || 0);
+    const prevPaid = inv.status === 'paid' ? total : Math.min(total, Math.max(0, Number(inv.amountPaid) || 0));
+    const remaining = Math.max(0, Math.round((total - prevPaid) * 100) / 100);
+    const amt = parseFloat(quickPayState.amountInput);
+
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setQuickPayState(prev => prev ? { ...prev, error: activeLang === 'ur' ? 'براہ کرم 0 سے زیادہ درست رقم درج کریں۔' : 'Enter a valid amount greater than 0.' } : null);
+      return;
+    }
+    if (amt > remaining + 0.01) {
+      setQuickPayState(prev => prev ? { ...prev, error: activeLang === 'ur' ? `رقم بقایا واجبات (${formatMoney(remaining)}) سے زیادہ نہیں ہو سکتی۔` : `Cannot exceed remaining balance (${formatMoney(remaining)}).` } : null);
+      return;
+    }
+
+    const updated = recordInvoicePartialPayment(
+      user.id,
+      inv.id,
+      amt,
+      quickPayState.method,
+      quickPayState.date,
+      quickPayState.note
+    );
+    if (updated) {
+      pushServerSync().catch(() => {});
+      if (detailModal?.type === 'invoice' && detailModal.data?.id === updated.id) {
+        setDetailModal({ type: 'invoice', data: updated });
+      }
+      setLocalRefreshTick(prev => prev + 1);
+      onRefreshStats?.();
+    }
+    setQuickPayState(null);
   };
 
   const handleResetConfirm = async () => {
@@ -255,6 +445,16 @@ export default function Dashboard({
               <span>{isPlAdvisorDisabled ? 'Activate P&L Alert' : 'Profit / Loss Advisor'}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={openDashboardProfitLossPdf}
+            className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-indigo-500/40 text-indigo-300 hover:text-white text-xs font-bold px-3.5 py-2.5 rounded-xl cursor-pointer shadow-lg transition"
+            title={activeLang === 'ur' ? 'ڈیش بورڈ منافع و نقصان کی مکمل اسٹیٹمنٹ PDF میں دیکھیں یا شیئر کریں' : 'View, Download or Share Dashboard Profit & Loss PDF Statement'}
+          >
+            <FileText className="w-4 h-4 text-indigo-400" />
+            <span>{activeLang === 'ur' ? 'منافع و نقصان PDF' : 'Profit & Loss PDF'}</span>
+          </button>
 
           <button
             onClick={() => setShowResetModal(true)}
@@ -1012,8 +1212,45 @@ export default function Dashboard({
                             <span className="text-xs">GRAND TOTAL:</span>
                             <span className="font-mono text-emerald-400 text-lg">{formatMoney(inv.total)}</span>
                           </div>
+                          {inv.status !== 'normal' && (() => {
+                            const paidAmt = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : (inv.status === 'paid' ? Number(inv.total) || 0 : 0);
+                            const dueAmt = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : (inv.status === 'paid' ? 0 : Math.max(0, (Number(inv.total) || 0) - paidAmt));
+                            return (
+                              <>
+                                <div className="flex justify-between text-emerald-400 items-center text-[11px] pt-1">
+                                  <span>Amount Paid:</span>
+                                  <span className="font-mono font-bold">{formatMoney(paidAmt)}</span>
+                                </div>
+                                <div className="flex justify-between text-amber-400 items-center text-[11px] font-bold">
+                                  <span>Balance Due:</span>
+                                  <span className="font-mono">{formatMoney(dueAmt)}</span>
+                                </div>
+                              </>
+                            );
+                          })()}
                         </div>
                       </div>
+
+                      {inv.status !== 'normal' &&
+                        inv.status !== 'paid' &&
+                        (inv.balanceDue !== undefined ? inv.balanceDue : inv.total) > 0.005 &&
+                        inv.paymentHistory &&
+                        inv.paymentHistory.length > 0 && (
+                        <div className="border-t border-slate-800 pt-3 space-y-1.5">
+                          <p className="text-slate-500 text-[10px] uppercase font-bold">Payment Installments ({inv.paymentHistory.length}):</p>
+                          <div className="space-y-1 max-h-32 overflow-y-auto">
+                            {inv.paymentHistory.map((inst: any) => (
+                              <div key={inst.id} className="flex justify-between items-center bg-slate-950/60 border border-slate-850 rounded-lg px-3 py-1.5 text-[11px]">
+                                <span className="text-slate-300">
+                                  {inst.date} • <span className="uppercase font-bold text-indigo-400">{inst.method}</span>
+                                  {inst.note ? ` — ${inst.note}` : ''}
+                                </span>
+                                <span className="font-mono font-bold text-emerald-400">+{formatMoney(Number(inst.amount) || 0)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {inv.notes && (
                         <div className="border-t border-slate-800 pt-3">
@@ -1025,7 +1262,24 @@ export default function Dashboard({
                       )}
                     </div>
 
-                    <div className="flex justify-end pt-1">
+                    <div className="flex flex-wrap justify-end gap-2 pt-1">
+                      {(() => {
+                        const paidAmt = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : (inv.status === 'paid' ? Number(inv.total) || 0 : 0);
+                        const dueAmt = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : (inv.status === 'paid' ? 0 : Math.max(0, (Number(inv.total) || 0) - paidAmt));
+                        if (inv.status !== 'normal' && inv.status !== 'paid' && dueAmt > 0.005) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openQuickPay(inv)}
+                              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold cursor-pointer transition text-xs flex items-center gap-1.5 shadow-lg shadow-emerald-950/30"
+                            >
+                              <Wallet className="w-3.5 h-3.5" />
+                              {activeLang === 'ur' ? 'مزید جزوی ادائیگی وصول کریں' : '+ Receive Partial / Pay'}
+                            </button>
+                          );
+                        }
+                        return null;
+                      })()}
                       <button 
                         onClick={() => {
                           setDetailModal(null);
@@ -1613,6 +1867,14 @@ export default function Dashboard({
                     </div>
 
                     <div className="flex flex-wrap justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={openDashboardProfitLossPdf}
+                        className="px-4 py-2 bg-slate-900 hover:bg-slate-800 border border-indigo-500/40 text-indigo-300 hover:text-white rounded-xl font-bold cursor-pointer transition text-xs flex items-center gap-1.5"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>{activeLang === 'ur' ? 'P&L اسٹیٹمنٹ PDF' : 'P&L Statement PDF'}</span>
+                      </button>
                       {onOpenProfitLossAdvisor && (
                         <button
                           type="button"
@@ -1771,20 +2033,34 @@ export default function Dashboard({
                             <div
                               key={inv.id}
                               onClick={() => openDetailModal('invoice', inv)}
-                              className="bg-slate-900/50 hover:bg-slate-950 border border-slate-850 rounded-xl p-3 flex justify-between items-center hover:border-amber-500/40 cursor-pointer transition"
+                              className="bg-slate-900/50 hover:bg-slate-950 border border-slate-850 rounded-xl p-3 flex justify-between items-center gap-3 hover:border-amber-500/40 cursor-pointer transition"
                             >
-                              <div className="space-y-0.5">
-                                <p className="font-extrabold text-white text-xs flex items-center gap-2">
+                              <div className="space-y-0.5 min-w-0 flex-1">
+                                <p className="font-extrabold text-white text-xs flex items-center gap-2 flex-wrap">
                                   <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950 border border-white/10 text-indigo-300">{inv.invoiceNumber}</span>
-                                  <span>{inv.customerName}</span>
+                                  <span className="truncate">{inv.customerName}</span>
                                 </p>
                                 <p className="text-[10px] text-slate-400">
                                   Total: {formatMoney(inv.total)} • Paid: {formatMoney(paid)} • Due: {inv.dueDate || inv.date}
                                 </p>
                               </div>
-                              <div className="text-right">
-                                <p className="text-amber-400 font-black font-mono text-xs">{formatMoney(due)}</p>
-                                <span className="text-[9px] uppercase font-bold text-amber-300">{inv.status}</span>
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openQuickPay(inv);
+                                  }}
+                                  className="px-2.5 py-1.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 rounded-lg text-[10px] font-bold transition cursor-pointer flex items-center gap-1"
+                                  title="Receive partial or full dues on this invoice"
+                                >
+                                  <Wallet className="w-3 h-3" />
+                                  <span>+ Partial Pay</span>
+                                </button>
+                                <div className="text-right">
+                                  <p className="text-amber-400 font-black font-mono text-xs">{formatMoney(due)}</p>
+                                  <span className="text-[9px] uppercase font-bold text-amber-300">{inv.status}</span>
+                                </div>
                               </div>
                             </div>
                           );
@@ -1896,6 +2172,162 @@ export default function Dashboard({
         </div>
       )}
 
+      {/* Quick Partial Receivable Payment Modal */}
+      {quickPayState && (() => {
+        const inv = quickPayState.invoice;
+        const total = Math.max(0, Number(inv.total) || 0);
+        const prevPaid = inv.status === 'paid' ? total : Math.min(total, Math.max(0, Number(inv.amountPaid) || 0));
+        const remaining = Math.max(0, Math.round((total - prevPaid) * 100) / 100);
+        const entering = Math.max(0, parseFloat(quickPayState.amountInput) || 0);
+        const projectedPaid = Math.min(total, Math.round((prevPaid + entering) * 100) / 100);
+        const projectedDue = Math.max(0, Math.round((total - projectedPaid) * 100) / 100);
+
+        return (
+          <div className="fixed inset-0 z-[140] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm">
+            <div className="absolute inset-0" onClick={() => setQuickPayState(null)} />
+            <form
+              onSubmit={handleQuickPaySubmit}
+              className="relative z-10 w-full max-w-md bg-slate-900 border border-emerald-500/35 rounded-2xl p-5 sm:p-6 shadow-2xl space-y-4 text-xs"
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                    <Wallet className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white">
+                      {activeLang === 'ur' ? 'مزید جزوی رقم وصول کریں' : 'Receive Partial / Additional Receivable'}
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      #{inv.invoiceNumber} • {inv.customerName}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickPayState(null)}
+                  className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 bg-slate-950/70 border border-slate-800 rounded-xl p-3 text-center">
+                <div>
+                  <span className="text-[9px] uppercase text-slate-500 font-bold block">Total</span>
+                  <span className="font-mono font-bold text-white text-xs">{formatMoney(total)}</span>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-slate-500 font-bold block">Paid</span>
+                  <span className="font-mono font-bold text-emerald-400 text-xs">{formatMoney(prevPaid)}</span>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-slate-500 font-bold block">Due</span>
+                  <span className="font-mono font-black text-amber-400 text-xs">{formatMoney(remaining)}</span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="font-bold text-slate-300">
+                    {activeLang === 'ur' ? `وصول شدہ رقم (${symbol}) *` : `Amount Received (${symbol}) *`}
+                  </label>
+                  <div className="flex gap-1">
+                    {[
+                      { label: '25%', val: Math.round(remaining * 0.25 * 100) / 100 },
+                      { label: '50%', val: Math.round(remaining * 0.5 * 100) / 100 },
+                      { label: 'Full Due', val: remaining },
+                    ].map(preset => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => setQuickPayState(prev => prev ? { ...prev, amountInput: String(preset.val), error: undefined } : null)}
+                        className="px-2 py-0.5 bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white rounded text-[9px] font-bold transition cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={remaining}
+                  required
+                  placeholder={`Max ${remaining.toFixed(2)}`}
+                  value={quickPayState.amountInput}
+                  onChange={(e) => setQuickPayState(prev => prev ? { ...prev, amountInput: e.target.value, error: undefined } : null)}
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-white outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-400 text-[11px]">Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={quickPayState.date}
+                    onChange={(e) => setQuickPayState(prev => prev ? { ...prev, date: e.target.value } : null)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-400 text-[11px]">Method</label>
+                  <select
+                    value={quickPayState.method}
+                    onChange={(e) => setQuickPayState(prev => prev ? { ...prev, method: e.target.value as any } : null)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                  >
+                    <option value="cash">💵 Cash</option>
+                    <option value="bank">🏛️ Bank Transfer</option>
+                    <option value="card">💳 Card</option>
+                    <option value="other">🔄 Other</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-400 text-[11px]">Note (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Partial installment received"
+                  value={quickPayState.note}
+                  onChange={(e) => setQuickPayState(prev => prev ? { ...prev, note: e.target.value } : null)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                />
+              </div>
+
+              <div className="flex justify-between items-center bg-slate-950/60 border border-slate-800 rounded-xl px-3.5 py-2.5 text-[11px]">
+                <span className="text-emerald-400 font-bold">New Paid: <strong className="font-mono">{formatMoney(projectedPaid)}</strong></span>
+                <span className="text-amber-400 font-bold">New Due: <strong className="font-mono">{formatMoney(projectedDue)}</strong></span>
+              </div>
+
+              {quickPayState.error && (
+                <p className="text-[11px] text-rose-400 font-semibold">{quickPayState.error}</p>
+              )}
+
+              <div className="flex gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setQuickPayState(null)}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold transition cursor-pointer"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold transition cursor-pointer shadow-lg shadow-emerald-950/40"
+                >
+                  {activeLang === 'ur' ? 'وصولی محفوظ کریں' : 'Save Payment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
       {/* Wipe Data Safety Check Portal */}
       <ConfirmModal
         isOpen={showResetModal}
@@ -1910,6 +2342,33 @@ export default function Dashboard({
         confirmText={t.resetLedger || 'Reset Ledger'}
         language={activeLang}
       />
+
+      {dashboardPdfState && (
+        <FullScreenPdfPreview
+          pdfPayload={dashboardPdfState.payload}
+          title={dashboardPdfState.title}
+          subtitle={dashboardPdfState.subtitle}
+          language={activeLang}
+          pdfLanguage={dashboardPdfState.pdfLanguage}
+          onChangePdfLanguage={switchDashboardPdfLanguage}
+          onBack={closeDashboardProfitLossPdf}
+          onDownload={() => {
+            const { doc } = buildFreshDashboardPdfDoc(dashboardPdfState.pdfLanguage);
+            saveOrPreviewPdf(doc, dashboardPdfState.payload.filename);
+          }}
+          shareContext={{
+            documentType: 'dashboard',
+            invoiceNumber: dashboardPdfState.title,
+            customerName: user.companyName,
+            companyName: user.companyName,
+            currency: user.currency,
+            totalFormatted: dashboardPdfState.totalSalesFormatted,
+            paidFormatted: dashboardPdfState.totalExpensesFormatted,
+            balanceFormatted: dashboardPdfState.netProfitFormatted,
+            isNormalInvoice: false,
+          }}
+        />
+      )}
     </motion.div>
   );
 }

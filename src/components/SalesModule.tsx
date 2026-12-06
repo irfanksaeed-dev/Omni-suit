@@ -1,21 +1,31 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { UserTenant, Sale, InvoiceItem, Product, Customer, Invoice } from '../types';
+import { UserTenant, Sale, InvoiceItem, Product, Customer, Invoice, Language } from '../types';
 import { translations, currencySymbols } from '../translations';
 import { 
   getSales, addSale, editSale, deleteSale, 
   getCustomers, getInvoices, addInvoice, addCustomer, 
-  getProducts, editProduct, getNextInvoiceId 
+  getProducts, editProduct, getNextInvoiceId,
+  getCustomerPayments, isLegacySeedInvoice
 } from '../db';
 import { 
   Plus, Search, Trash2, Calendar, FileSpreadsheet, DollarSign, 
   Filter, ReceiptText, ShoppingCart, ShoppingBag, CreditCard, 
   ChevronRight, Check, AlertTriangle, Minus, Tag, Edit2, 
   Info, X, User, Mail, Send, ExternalLink, Percent, 
-  Printer, CheckCircle2, ArrowRight, RefreshCw, Layers
+  Printer, CheckCircle2, ArrowRight, RefreshCw, Layers, FileText, Eye, Download
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
-import { buildInvoicePdfDoc, saveOrPreviewPdf, warmLogoCache } from '../utils/pdfExport';
+import FullScreenPdfPreview from './FullScreenPdfPreview';
+import {
+  buildInvoicePdfDoc,
+  buildSalesPaymentsStatementPdfDoc,
+  createPdfPreviewPayload,
+  PdfPreviewPayload,
+  saveOrPreviewPdf,
+  warmLogoCache,
+} from '../utils/pdfExport';
+import { getPdfLabels } from '../utils/pdfI18n';
 import { cleanPhoneForWhatsApp, getDefaultPhoneCode } from '../utils/phone';
 import { getBaseAppUrl, copyTextToClipboard, openExternalLink } from '../utils/links';
 
@@ -100,6 +110,33 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
 
   const lastOpenedSaleIdRef = useRef<string | null>(null);
   const qrCacheRef = useRef<Record<string, string>>({});
+  const [statementPdfState, setStatementPdfState] = useState<{
+    payload: PdfPreviewPayload;
+    pdfLanguage: Language;
+    docKind: 'statement' | 'receipt';
+    isReceiptDoc?: boolean;
+    receiptSale?: Sale;
+    receiptInvoice?: Invoice;
+    filterLabel?: string;
+    title: string;
+    subtitle: string;
+    totalBilled: number;
+    totalCollected: number;
+    totalDue: number;
+    sharePhone?: string;
+    shareEmail?: string;
+    shareInvoiceNumber?: string;
+    shareCustomerName?: string;
+    isNormalInvoice?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (statementPdfState?.payload.blobUrl) {
+        try { URL.revokeObjectURL(statementPdfState.payload.blobUrl); } catch {}
+      }
+    };
+  }, [statementPdfState]);
 
   // Sync sharing info and preload QR when detail/receipt sale changes
   useEffect(() => {
@@ -364,75 +401,308 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
     });
   };
 
-  // Synchronous PDF Generation & Download for POS Receipts / Invoices
-  const handleDownloadSalePDF = (sale: Sale) => {
+  // Build resolved invoice object & PDF doc for a POS Sale / Saved Customer Invoice
+  const resolveSaleReceiptData = (sale: Sale) => {
+    const invoices = getInvoices(user.id);
+    const matchedInv: Invoice | undefined =
+      (sale.invoiceId ? invoices.find(i => i.id === sale.invoiceId) : undefined) ||
+      (sale.receiptNumber ? invoices.find(i => i.invoiceNumber === sale.receiptNumber) : undefined);
+
+    const hasSavedCustomerInvoice = Boolean(
+      matchedInv && matchedInv.customerId && matchedInv.customerId !== 'walk-in'
+    );
+
+    let inv: Invoice | undefined = matchedInv;
+    if (!inv) {
+      const isCredit = sale.paymentMethod === 'credit' || sale.isCredit;
+      const total = Number(sale.amount || 0);
+      const subtotal = sale.subtotal !== undefined ? Number(sale.subtotal) : total;
+      const taxAmount = Number(sale.taxAmount || 0);
+      const taxRate = Number(sale.taxRate || 0);
+      const discount = Number(sale.discount || 0);
+      inv = {
+        id: sale.invoiceId || sale.id,
+        tenantId: user.id,
+        invoiceNumber: sale.receiptNumber || `REC-${sale.id.substring(0, 6).toUpperCase()}`,
+        customerId: sale.customerId || 'walk-in',
+        customerName: sale.customerName || 'Walk-In Customer',
+        date: sale.date,
+        dueDate: '',
+        items: (sale.items && sale.items.length > 0)
+          ? sale.items
+          : [{
+              productId: 'sale-item',
+              productName: sale.description || sale.category || 'POS Sale',
+              quantity: 1,
+              price: subtotal,
+              total: total,
+            }],
+        subtotal,
+        taxRate,
+        taxAmount,
+        discount,
+        total,
+        amountPaid: isCredit ? 0 : total,
+        balanceDue: isCredit ? total : 0,
+        notes: sale.description || 'Official POS Transaction Receipt.',
+        status: isCredit ? 'unpaid' : 'paid',
+        paymentMethod: sale.paymentMethod,
+        createdAt: sale.createdAt,
+      };
+    }
+
+    const custMeta = customers.find(c => c.id === inv!.customerId);
+    const cacheKey = sale.invoiceId || sale.id;
+    const qrCode = qrCacheRef.current[cacheKey] || null;
+    const isReceiptDoc = !hasSavedCustomerInvoice;
+    return { inv, custMeta, qrCode, isReceiptDoc, hasSavedCustomerInvoice };
+  };
+
+  // Full-Screen Invoice / Receipt PDF Preview with Language Converter + Download/Share/Print
+  const openSalePreview = (sale: Sale) => {
     try {
-      const invoices = getInvoices(user.id);
-      let inv: Invoice | undefined = sale.invoiceId
-        ? invoices.find(i => i.id === sale.invoiceId)
-        : undefined;
-
-      if (!inv && sale.receiptNumber) {
-        inv = invoices.find(i => i.invoiceNumber === sale.receiptNumber);
-      }
-
-      if (!inv) {
-        const isCredit = sale.paymentMethod === 'credit' || sale.isCredit;
-        const total = Number(sale.amount || 0);
-        const subtotal = sale.subtotal !== undefined ? Number(sale.subtotal) : total;
-        const taxAmount = Number(sale.taxAmount || 0);
-        const taxRate = Number(sale.taxRate || 0);
-        const discount = Number(sale.discount || 0);
-        inv = {
-          id: sale.invoiceId || sale.id,
-          tenantId: user.id,
-          invoiceNumber: sale.receiptNumber || `REC-${sale.id.substring(0, 6).toUpperCase()}`,
-          customerId: sale.customerId || 'walk-in',
-          customerName: sale.customerName || 'Walk-In Customer',
-          date: sale.date,
-          dueDate: '',
-          items: (sale.items && sale.items.length > 0)
-            ? sale.items
-            : [{
-                productId: 'sale-item',
-                productName: sale.description || sale.category || 'POS Sale',
-                quantity: 1,
-                price: subtotal,
-                total: total,
-              }],
-          subtotal,
-          taxRate,
-          taxAmount,
-          discount,
-          total,
-          amountPaid: isCredit ? 0 : total,
-          balanceDue: isCredit ? total : 0,
-          notes: sale.description || 'Official POS Transaction Receipt.',
-          status: isCredit ? 'unpaid' : 'paid',
-          paymentMethod: sale.paymentMethod,
-          createdAt: sale.createdAt,
-        };
-      }
-
-      const custMeta = customers.find(c => c.id === inv!.customerId);
-      const cacheKey = sale.invoiceId || sale.id;
-      const qrCode = qrCacheRef.current[cacheKey] || null;
-
+      const { inv, custMeta, qrCode, isReceiptDoc } = resolveSaleReceiptData(sale);
       const doc = buildInvoicePdfDoc({
         invoice: inv,
         tenant: user,
         customer: custMeta,
         qrCodeBase64: qrCode,
         showLogo: true,
-        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE / RECEIPT' : 'INVOICE / RECEIPT',
-        footerLeft: 'Page 1 | Verified Point of Sale Receipt',
-        footerRight: 'Thank you for shopping with us!',
+        isReceipt: isReceiptDoc,
+        language: user.language,
       });
 
-      saveOrPreviewPdf(doc, `Receipt_${inv.invoiceNumber || inv.id}.pdf`, false);
+      const prefix = isReceiptDoc ? 'Receipt' : 'Invoice';
+      const filename = `${prefix}_${inv.invoiceNumber || inv.id}.pdf`;
+      const payload = createPdfPreviewPayload(doc, filename);
+      const totalVal = Number(inv.total || 0);
+      const paidVal = inv.status === 'paid' ? totalVal : Number(inv.amountPaid || 0);
+      const dueVal = inv.status === 'paid' ? 0 : Math.max(0, Number(inv.balanceDue ?? (totalVal - paidVal)));
+      const labels = getPdfLabels(user.language);
+      const docTitle = isReceiptDoc
+        ? (Number(inv.taxAmount || 0) > 0 ? labels.taxReceiptTitle : labels.receiptTitle)
+        : (Number(inv.taxAmount || 0) > 0 ? labels.taxInvoiceTitle : labels.invoiceTitle);
+
+      setStatementPdfState((prev) => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+        }
+        return {
+          payload,
+          pdfLanguage: user.language,
+          docKind: 'receipt',
+          isReceiptDoc,
+          receiptSale: sale,
+          receiptInvoice: inv,
+          title: `${docTitle} #${inv.invoiceNumber || inv.id}`,
+          subtitle: `${custMeta?.name || inv.customerName} • ${inv.date}`,
+          totalBilled: totalVal,
+          totalCollected: paidVal,
+          totalDue: dueVal,
+          sharePhone: custMeta?.phone || '',
+          shareEmail: custMeta?.email || '',
+          shareInvoiceNumber: inv.invoiceNumber,
+          shareCustomerName: custMeta?.name || inv.customerName || 'Customer',
+          isNormalInvoice: inv.status === 'normal',
+        };
+      });
     } catch (err) {
-      console.error('Failed to export PDF receipt:', err);
+      console.error('Failed to open sale invoice PDF preview:', err);
     }
+  };
+
+  // Direct PDF Download for Sale Receipt / Saved Customer Invoice
+  const handleDownloadSalePDF = (sale: Sale) => {
+    try {
+      const { inv, custMeta, qrCode, isReceiptDoc } = resolveSaleReceiptData(sale);
+      const doc = buildInvoicePdfDoc({
+        invoice: inv,
+        tenant: user,
+        customer: custMeta,
+        qrCodeBase64: qrCode,
+        showLogo: true,
+        isReceipt: isReceiptDoc,
+        language: user.language,
+      });
+      const prefix = isReceiptDoc ? 'Receipt' : 'Invoice';
+      const filename = `${prefix}_${inv.invoiceNumber || inv.id}.pdf`;
+      saveOrPreviewPdf(doc, filename);
+    } catch (err) {
+      console.error('Failed to download sale PDF:', err);
+    }
+  };
+
+  const buildSalesStatementDoc = (langOverride?: Language, customFilterLabel?: string) => {
+    const latestSales = getSales(user.id);
+    const latestInvoices = getInvoices(user.id).filter((i) => !isLegacySeedInvoice(i));
+    const latestCustomerPayments = getCustomerPayments(user.id);
+    const hasFilters = Boolean(searchTerm.trim()) || categoryFilter !== 'all' || customerFilter !== 'all';
+
+    const targetSales = hasFilters ? filteredSales : latestSales;
+    const linkedInvIds = new Set(targetSales.map((s) => s.invoiceId).filter(Boolean) as string[]);
+    const matchingCustomerIds = new Set<string>();
+    targetSales.forEach((s) => {
+      if (s.customerId) matchingCustomerIds.add(s.customerId);
+    });
+    if (customerFilter !== 'all') {
+      customers
+        .filter((c) => c.name.trim().toLowerCase() === customerFilter.toLowerCase())
+        .forEach((c) => matchingCustomerIds.add(c.id));
+    }
+
+    const targetInvoices = hasFilters
+      ? latestInvoices.filter(
+          (inv) =>
+            linkedInvIds.has(inv.id) ||
+            (customerFilter !== 'all' && inv.customerName.trim().toLowerCase() === customerFilter.toLowerCase())
+        )
+      : latestInvoices;
+
+    const targetPayments = hasFilters
+      ? latestCustomerPayments.filter((cp) => matchingCustomerIds.has(cp.customerId))
+      : latestCustomerPayments;
+
+    const scopeParts: string[] = [];
+    if (customerFilter !== 'all') scopeParts.push(`Customer: ${customerFilter}`);
+    if (categoryFilter !== 'all') scopeParts.push(`Category: ${categoryFilter}`);
+    if (searchTerm.trim()) scopeParts.push(`Search: "${searchTerm.trim()}"`);
+    const resolvedFilter = customFilterLabel || (scopeParts.length > 0 ? scopeParts.join(' • ') : 'All Sales & Receivables');
+
+    const doc = buildSalesPaymentsStatementPdfDoc({
+      sales: targetSales,
+      invoices: targetInvoices,
+      customerPayments: targetPayments,
+      customers,
+      tenant: user,
+      filterLabel: resolvedFilter,
+      showLogo: true,
+      language: langOverride || user.language,
+    });
+
+    return { doc, targetSales, targetInvoices, filterLabel: resolvedFilter };
+  };
+
+  const openSalesPaymentsStatementPdf = () => {
+    try {
+      const { doc, targetSales, targetInvoices, filterLabel } = buildSalesStatementDoc(user.language);
+
+      const dateTag = new Date().toISOString().split('T')[0];
+      const payload = createPdfPreviewPayload(doc, `Sales_Payments_Statement_${dateTag}.pdf`);
+
+      const linkedSet = new Set(targetSales.map((s) => s.invoiceId).filter(Boolean) as string[]);
+      const invMap = new Map(targetInvoices.map((i) => [i.id, i]));
+      let totalBilled = 0;
+      let totalCollected = 0;
+      let totalDue = 0;
+
+      targetSales.forEach((s) => {
+        const inv = s.invoiceId ? invMap.get(s.invoiceId) : undefined;
+        const amt = Number(s.amount) || 0;
+        totalBilled += amt;
+        if (inv && inv.status !== 'normal') {
+          const paid = inv.status === 'paid' ? amt : Math.min(amt, Number(inv.amountPaid) || 0);
+          const due = inv.status === 'paid' ? 0 : Math.max(0, Number(inv.balanceDue ?? (amt - paid)));
+          totalCollected += paid;
+          totalDue += due;
+        } else {
+          const isCred = s.paymentMethod === 'credit' || s.isCredit;
+          totalCollected += isCred ? 0 : amt;
+          totalDue += isCred ? amt : 0;
+        }
+      });
+
+      targetInvoices
+        .filter((i) => !linkedSet.has(i.id) && i.status !== 'normal')
+        .forEach((inv) => {
+          const amt = Number(inv.total) || 0;
+          const paid = inv.status === 'paid' ? amt : Math.min(amt, Number(inv.amountPaid) || 0);
+          const due = inv.status === 'paid' ? 0 : Math.max(0, Number(inv.balanceDue ?? (amt - paid)));
+          totalBilled += amt;
+          totalCollected += paid;
+          totalDue += due;
+        });
+
+      setStatementPdfState((prev) => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+        }
+        return {
+          payload,
+          pdfLanguage: user.language,
+          docKind: 'statement',
+          filterLabel,
+          title: `${getPdfLabels(user.language).salesStatementTitle} PDF`,
+          subtitle: `${targetSales.length} Sales • ${filterLabel}`,
+          totalBilled,
+          totalCollected,
+          totalDue,
+        };
+      });
+    } catch (err) {
+      console.error('Failed to generate Sales Payments Statement PDF:', err);
+    }
+  };
+
+  const switchSalesPdfLanguage = (nextLang: Language) => {
+    if (!statementPdfState) return;
+    try {
+      if (statementPdfState.docKind === 'receipt' && statementPdfState.receiptSale) {
+        const { inv, custMeta, qrCode, isReceiptDoc } = resolveSaleReceiptData(statementPdfState.receiptSale);
+        const activeIsReceipt = statementPdfState.isReceiptDoc ?? isReceiptDoc;
+        const doc = buildInvoicePdfDoc({
+          invoice: inv,
+          tenant: user,
+          customer: custMeta,
+          qrCodeBase64: qrCode,
+          showLogo: true,
+          isReceipt: activeIsReceipt,
+          language: nextLang,
+        });
+        const nextPayload = createPdfPreviewPayload(doc, statementPdfState.payload.filename);
+        const nextLabels = getPdfLabels(nextLang);
+        const nextTitle = activeIsReceipt
+          ? (Number(inv.taxAmount || 0) > 0 ? nextLabels.taxReceiptTitle : nextLabels.receiptTitle)
+          : (Number(inv.taxAmount || 0) > 0 ? nextLabels.taxInvoiceTitle : nextLabels.invoiceTitle);
+        setStatementPdfState((prev) => {
+          if (!prev) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return {
+            ...prev,
+            payload: nextPayload,
+            pdfLanguage: nextLang,
+            title: `${nextTitle} #${inv.invoiceNumber || inv.id}`,
+          };
+        });
+      } else {
+        const { doc } = buildSalesStatementDoc(nextLang, statementPdfState.filterLabel);
+        const nextPayload = createPdfPreviewPayload(doc, statementPdfState.payload.filename);
+        setStatementPdfState((prev) => {
+          if (!prev) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return {
+            ...prev,
+            payload: nextPayload,
+            pdfLanguage: nextLang,
+            title: `${getPdfLabels(nextLang).salesStatementTitle} PDF`,
+          };
+        });
+      }
+    } catch (err) {
+      console.error('Failed to switch Sales PDF language:', err);
+    }
+  };
+
+  const closeStatementPdf = () => {
+    setStatementPdfState((prev) => {
+      if (prev?.payload.blobUrl) {
+        try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+      }
+      return null;
+    });
   };
 
   // WhatsApp & Email sharing
@@ -833,29 +1103,41 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
             Cart-based Point of Sale, live inventory stock sync, UAE VAT calculations & instant receipts.
           </p>
         </div>
-        <button
-          onClick={() => {
-            setSaleType('itemized');
-            setBasket([]);
-            setSearchProductQuery('');
-            setDiscountValue('0');
-            setIsVatEnabled((user.taxRate ?? 5) > 0);
-            setVatRate(user.taxRate !== undefined ? user.taxRate.toString() : '5');
-            setPaymentMethod('cash');
-            setCustomerMode('walkin');
-            setCustomerName('Walk-In Customer');
-            setSelectedCustomerId('');
-            setNewCustPhone('');
-            setNewCustEmail('');
-            setDirectAmount('');
-            setDescription('');
-            setShowAddModal(true);
-          }}
-          className="flex items-center justify-center gap-2 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg shadow-indigo-900/30 hover:shadow-indigo-800/50 transition-all cursor-pointer"
-        >
-          <ShoppingCart className="w-4 h-4" />
-          <span>{t.addSale} (POS)</span>
-        </button>
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={openSalesPaymentsStatementPdf}
+            className="flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-indigo-500/40 text-indigo-300 hover:text-white font-bold text-xs px-3.5 py-2.5 rounded-xl transition cursor-pointer shadow"
+            title={user.language === 'ur' ? 'سیلز پیمنٹس کی مکمل اسٹیٹمنٹ PDF میں دیکھیں یا شیئر کریں' : 'View or Share Sales Payments Details Statement PDF'}
+          >
+            <FileText className="w-4 h-4 text-indigo-400" />
+            <span>{user.language === 'ur' ? 'پیمنٹس اسٹیٹمنٹ PDF' : 'Payments Statement PDF'}</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setSaleType('itemized');
+              setBasket([]);
+              setSearchProductQuery('');
+              setDiscountValue('0');
+              setIsVatEnabled((user.taxRate ?? 5) > 0);
+              setVatRate(user.taxRate !== undefined ? user.taxRate.toString() : '5');
+              setPaymentMethod('cash');
+              setCustomerMode('walkin');
+              setCustomerName('Walk-In Customer');
+              setSelectedCustomerId('');
+              setNewCustPhone('');
+              setNewCustEmail('');
+              setDirectAmount('');
+              setDescription('');
+              setShowAddModal(true);
+            }}
+            className="flex items-center justify-center gap-2 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow-lg shadow-indigo-900/30 hover:shadow-indigo-800/50 transition-all cursor-pointer"
+          >
+            <ShoppingCart className="w-4 h-4" />
+            <span>{t.addSale} (POS)</span>
+          </button>
+        </div>
       </div>
 
       {/* Filters Bar */}
@@ -982,14 +1264,30 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                         {formatMoney(sale.amount)}
                       </td>
                       <td className="px-5 py-4 text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
-                            onClick={() => handleDownloadSalePDF(sale)}
-                            className="text-[10px] bg-emerald-950/40 hover:bg-emerald-900 border border-emerald-800/30 text-emerald-400 font-bold px-2 py-1 rounded-lg transition cursor-pointer"
-                            title="Receipt PDF"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openSalePreview(sale);
+                            }}
+                            className="text-[10px] bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 font-bold px-2.5 py-1 rounded-lg transition cursor-pointer flex items-center gap-1"
+                            title="Full Screen Invoice / Receipt Preview"
                           >
-                            📄 PDF
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Preview</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDownloadSalePDF(sale);
+                            }}
+                            className="text-[10px] bg-emerald-950/40 hover:bg-emerald-900 border border-emerald-800/30 text-emerald-400 font-bold px-2 py-1 rounded-lg transition cursor-pointer flex items-center gap-1"
+                            title="Download PDF"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>PDF</span>
                           </button>
                           <button
                             onClick={() => handleShareOnWhatsApp(sale)}
@@ -1062,11 +1360,26 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         type="button"
-                        onClick={() => handleDownloadSalePDF(sale)}
-                        className="text-[10px] bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-800/40 text-emerald-400 font-bold px-2.5 py-1 rounded-lg transition cursor-pointer flex items-center gap-1"
-                        title="Download Receipt PDF"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openSalePreview(sale);
+                        }}
+                        className="text-[10px] bg-indigo-600/20 hover:bg-indigo-600 border border-indigo-500/35 text-indigo-300 hover:text-white font-bold px-2.5 py-1 rounded-lg transition cursor-pointer flex items-center gap-1"
+                        title="Preview Invoice / Receipt PDF"
                       >
-                        <FileSpreadsheet className="w-3 h-3" />
+                        <Eye className="w-3 h-3" />
+                        <span>Preview</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDownloadSalePDF(sale);
+                        }}
+                        className="text-[10px] bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-800/40 text-emerald-400 font-bold px-2.5 py-1 rounded-lg transition cursor-pointer flex items-center gap-1"
+                        title="Download Receipt / Invoice PDF"
+                      >
+                        <Download className="w-3 h-3" />
                         <span>PDF</span>
                       </button>
                       <button
@@ -1823,14 +2136,24 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
 
             {/* Receipt Modal Footer CTA */}
             <div className="bg-slate-950 px-4 py-3 sm:px-6 sm:py-4 border-t border-slate-800 shrink-0 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
-              <button
-                type="button"
-                onClick={() => handleDownloadSalePDF(receiptSuccessSale)}
-                className="w-full sm:w-auto px-4 py-2.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-emerald-500/30 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
-              >
-                <FileSpreadsheet className="w-4 h-4 shrink-0" />
-                <span className="whitespace-nowrap">Download Receipt PDF</span>
-              </button>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openSalePreview(receiptSuccessSale)}
+                  className="w-full sm:w-auto px-4 py-2.5 bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
+                >
+                  <Eye className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Preview</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadSalePDF(receiptSuccessSale)}
+                  className="w-full sm:w-auto px-4 py-2.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-emerald-500/30 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Download Receipt PDF</span>
+                </button>
+              </div>
               
               <button
                 type="button"
@@ -1900,10 +2223,21 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
                   <span className="text-white font-mono">{detailSale.date}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 font-bold block mb-0.5">Receipt Ref:</span>
-                  <span className="text-indigo-400 font-mono font-bold">
-                    {detailSale.receiptNumber || detailSale.invoiceId || `#${detailSale.id.substring(0, 8).toUpperCase()}`}
-                  </span>
+                  <span className="text-slate-400 font-bold block mb-0.5">Receipt / Invoice Ref:</span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-indigo-400 font-mono font-bold">
+                      {detailSale.receiptNumber || detailSale.invoiceId || `#${detailSale.id.substring(0, 8).toUpperCase()}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => openSalePreview(detailSale)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 rounded-md font-bold text-[10px] transition cursor-pointer"
+                      title="Preview Saved Invoice / Receipt"
+                    >
+                      <Eye className="w-3 h-3" />
+                      <span>Preview</span>
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <span className="text-slate-400 font-bold block mb-0.5">Category:</span>
@@ -1991,14 +2325,24 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
             </div>
 
             <div className="bg-slate-950 px-4 py-3 sm:px-6 sm:py-4 border-t border-slate-800 shrink-0 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
-              <button
-                type="button"
-                onClick={() => handleDownloadSalePDF(detailSale)}
-                className="w-full sm:w-auto px-4 py-2.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-emerald-500/30 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
-              >
-                <FileSpreadsheet className="w-4 h-4 shrink-0" />
-                <span className="whitespace-nowrap">Download PDF</span>
-              </button>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openSalePreview(detailSale)}
+                  className="w-full sm:w-auto px-4 py-2.5 bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/35 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
+                >
+                  <Eye className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Preview Invoice</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadSalePDF(detailSale)}
+                  className="w-full sm:w-auto px-4 py-2.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-emerald-500/30 rounded-xl font-bold transition flex items-center justify-center gap-2 cursor-pointer text-xs"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Download PDF</span>
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => setDetailSale(null)}
@@ -2207,6 +2551,63 @@ export default function SalesModule({ user, onRefreshStats }: SalesModuleProps) 
         }}
         onClose={() => setDeleteId(null)}
       />
+
+      {statementPdfState && (
+        <FullScreenPdfPreview
+          pdfPayload={statementPdfState.payload}
+          title={statementPdfState.title}
+          subtitle={statementPdfState.subtitle}
+          language={user.language}
+          pdfLanguage={statementPdfState.pdfLanguage}
+          onChangePdfLanguage={switchSalesPdfLanguage}
+          onBack={closeStatementPdf}
+          onDownload={() => {
+            if (statementPdfState.docKind === 'receipt' && statementPdfState.receiptSale) {
+              const { inv, custMeta, qrCode, isReceiptDoc } = resolveSaleReceiptData(statementPdfState.receiptSale);
+              const doc = buildInvoicePdfDoc({
+                invoice: inv,
+                tenant: user,
+                customer: custMeta,
+                qrCodeBase64: qrCode,
+                showLogo: true,
+                isReceipt: statementPdfState.isReceiptDoc ?? isReceiptDoc,
+                language: statementPdfState.pdfLanguage,
+              });
+              saveOrPreviewPdf(doc, statementPdfState.payload.filename);
+              return;
+            }
+            const { doc } = buildSalesStatementDoc(statementPdfState.pdfLanguage, statementPdfState.filterLabel);
+            saveOrPreviewPdf(doc, statementPdfState.payload.filename);
+          }}
+          shareContext={
+            statementPdfState.docKind === 'receipt' && statementPdfState.receiptInvoice
+              ? {
+                  documentType: 'invoice',
+                  invoiceId: statementPdfState.receiptInvoice.id,
+                  invoiceNumber: statementPdfState.shareInvoiceNumber,
+                  customerName: statementPdfState.shareCustomerName,
+                  customerPhone: statementPdfState.sharePhone,
+                  customerEmail: statementPdfState.shareEmail,
+                  companyName: user.companyName,
+                  currency: user.currency,
+                  totalFormatted: formatMoney(statementPdfState.totalBilled),
+                  balanceFormatted: formatMoney(statementPdfState.totalDue),
+                  isNormalInvoice: statementPdfState.isNormalInvoice,
+                }
+              : {
+                  documentType: 'sales',
+                  invoiceNumber: statementPdfState.title,
+                  customerName: user.companyName,
+                  companyName: user.companyName,
+                  currency: user.currency,
+                  totalFormatted: formatMoney(statementPdfState.totalBilled),
+                  paidFormatted: formatMoney(statementPdfState.totalCollected),
+                  balanceFormatted: formatMoney(statementPdfState.totalDue),
+                  isNormalInvoice: statementPdfState.totalDue <= 0,
+                }
+          }
+        />
+      )}
     </div>
   );
 }

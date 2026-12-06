@@ -1,13 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { UserTenant, Customer, Invoice, CustomerPayment, CustomerReturn, Product } from '../types';
+import { UserTenant, Customer, Invoice, CustomerPayment, CustomerReturn, Product, Language } from '../types';
 import { translations } from '../translations';
-import { getCustomers, addCustomer, editCustomer, deleteCustomer, getNextCustomerId, toggleCustomerBlock, toggleCustomerApproval, getInvoices, getCustomerPayments, addCustomerPayment, deleteCustomerPayment, getCustomerReturns, addCustomerReturn, deleteCustomerReturn, getProducts } from '../db';
-import { Plus, Search, Trash2, Edit2, Contact, Phone, Mail, MapPin, User, ArrowRight, ShieldAlert, Check, Copy, KeyRound, Accessibility, RefreshCw, ArrowLeft, Receipt, CheckCircle, Clock, CreditCard, Building, Wallet, Calendar, ExternalLink, QrCode, Printer, Download, MessageSquare, Users, Bell, Eye } from 'lucide-react';
+import { getCustomers, addCustomer, editCustomer, deleteCustomer, getNextCustomerId, toggleCustomerBlock, toggleCustomerApproval, getInvoices, getCustomerPayments, addCustomerPayment, deleteCustomerPayment, getCustomerReturns, addCustomerReturn, deleteCustomerReturn, getProducts, recordInvoicePartialPayment, recordCustomerDuesFifoPayment, pushServerSync } from '../db';
+import { Plus, Search, Trash2, Edit2, Contact, Phone, Mail, MapPin, User, ArrowRight, ShieldAlert, Check, Copy, KeyRound, Accessibility, RefreshCw, ArrowLeft, Receipt, CheckCircle, Clock, CreditCard, Building, Wallet, Calendar, ExternalLink, QrCode, Printer, Download, MessageSquare, Users, Bell, Eye, X, FileText } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
 import FullScreenPdfPreview from './FullScreenPdfPreview';
-import { jsPDF } from 'jspdf';
-import { buildInvoicePdfDoc, createPdfPreviewPayload, drawPdfText, getPdfCurrencySymbol, PdfPreviewPayload, safeNum, safeStr, saveOrPreviewPdf, warmLogoCache } from '../utils/pdfExport';
+import { buildCustomerAccountStatementPdfDoc, buildCustomersDirectoryStatementPdfDoc, buildInvoicePdfDoc, createPdfPreviewPayload, PdfPreviewPayload, safeStr, saveOrPreviewPdf, warmLogoCache } from '../utils/pdfExport';
+import { getPdfLabels } from '../utils/pdfI18n';
 import { cleanPhoneForWhatsApp, getDefaultPhoneCode } from '../utils/phone';
 import { getBaseAppUrl, copyTextToClipboard, openExternalLink } from '../utils/links';
 
@@ -27,9 +27,26 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
   }, [user.logoUrl]);
 
   const [fullScreenPdfState, setFullScreenPdfState] = useState<{
-    invoice: Invoice;
+    invoice?: Invoice;
     customer?: Customer;
+    pdfLanguage: Language;
+    directoryArgs?: {
+      targetCustomers: Customer[];
+      filterLabel: string;
+    };
     payload: PdfPreviewPayload;
+    statementSummary?: {
+      title: string;
+      subtitle: string;
+      docRef: string;
+      customerName?: string;
+      customerPhone?: string;
+      customerEmail?: string;
+      totalBilled: number;
+      totalCredits: number;
+      netBalance: number;
+      onDownload: (lang?: Language) => void;
+    };
   } | null>(null);
 
   const openFullScreenPdfPreview = (inv: Invoice, cust?: Customer) => {
@@ -39,15 +56,14 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
         tenant: user,
         customer: cust,
         showLogo: true,
-        footerLeft: 'Page 1 | Invoice generated via secure ledger hub.',
-        footerRight: 'Processed with the merchant registry console.',
+        language: user.language,
       });
       const payload = createPdfPreviewPayload(doc, `Invoice_${inv.invoiceNumber || inv.id || 'Document'}.pdf`);
       setFullScreenPdfState(prev => {
         if (prev?.payload.blobUrl) {
           try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
         }
-        return { invoice: inv, customer: cust, payload };
+        return { invoice: inv, customer: cust, pdfLanguage: user.language, payload };
       });
     } catch (err) {
       console.error('Failed to open full screen PDF preview:', err);
@@ -63,15 +79,14 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
     });
   };
 
-  const generateInvoicePDF = (inv: Invoice, cust?: Customer) => {
+  const generateInvoicePDF = (inv: Invoice, cust?: Customer, langOverride?: Language) => {
     try {
       const doc = buildInvoicePdfDoc({
         invoice: inv,
         tenant: user,
         customer: cust,
         showLogo: true,
-        footerLeft: 'Page 1 | Invoice generated via secure ledger hub.',
-        footerRight: 'Processed with the merchant registry console.',
+        language: langOverride || user.language,
       });
       saveOrPreviewPdf(doc, `Invoice_${inv.invoiceNumber || inv.id || 'Document'}.pdf`);
     } catch (err) {
@@ -79,242 +94,323 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
     }
   };
 
-  const generateStatementPDF = (cust: Customer, timeline: any[]) => {
+  const computeCustomerStatementTotals = (custId: string) => {
+    const allInvs = getInvoices(user.id).filter(i => i.customerId === custId && i.status !== 'normal');
+    const pays = getCustomerPayments(user.id, custId);
+    const rets = getCustomerReturns(user.id, custId);
+    const consumedInvIds = new Set<string>();
+
+    let totalBilled = 0;
+    let totalCredits = 0;
+    allInvs.forEach(inv => {
+      consumedInvIds.add(inv.id);
+      const tot = Math.max(0, Number(inv.total) || 0);
+      totalBilled += tot;
+      const hist = Array.isArray(inv.paymentHistory) ? inv.paymentHistory : [];
+      if (hist.length > 0) {
+        hist.forEach(inst => {
+          totalCredits += Math.max(0, Number(inst.amount) || 0);
+        });
+      } else {
+        const paid = inv.amountPaid !== undefined ? Math.max(0, Number(inv.amountPaid) || 0) : inv.status === 'paid' ? tot : 0;
+        totalCredits += paid;
+      }
+    });
+
+    pays
+      .filter(p => !p.invoiceId || !consumedInvIds.has(p.invoiceId))
+      .forEach(p => {
+        totalCredits += Math.max(0, Number(p.amount) || 0);
+      });
+
+    rets.forEach(r => {
+      totalCredits += Math.max(0, Number(r.totalAmount) || 0);
+    });
+
+    return {
+      totalBilled: Math.round(totalBilled * 100) / 100,
+      totalCredits: Math.round(totalCredits * 100) / 100,
+      netBalance: Math.round((totalBilled - totalCredits) * 100) / 100,
+    };
+  };
+
+  const generateStatementPDF = (cust: Customer, langOverride?: Language) => {
     try {
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'letter',
+      const today = new Date().toISOString().split('T')[0];
+      const safeName = safeStr(cust.name, 'Customer').replace(/\s+/g, '_');
+      const doc = buildCustomerAccountStatementPdfDoc({
+        customer: cust,
+        invoices: getInvoices(user.id),
+        customerPayments: getCustomerPayments(user.id, cust.id),
+        customerReturns: getCustomerReturns(user.id, cust.id),
+        tenant: user,
+        showLogo: true,
+        language: langOverride || user.language,
       });
-
-      const pageWidth = doc.internal.pageSize.getWidth();
-      const pageHeight = doc.internal.pageSize.getHeight();
-      const marginX = 15;
-      const rightX = pageWidth - marginX;
-      const contentWidth = pageWidth - marginX * 2;
-
-      const symbol = `${getPdfCurrencySymbol(user.currency)} `;
-      const primaryColor: [number, number, number] = [79, 70, 229]; // Indigo 600
-      const darkNeutral: [number, number, number] = [15, 23, 42];   // Slate 900
-      const lightNeutral: [number, number, number] = [248, 250, 252]; // Slate 50
-      const grayText: [number, number, number] = [100, 116, 139];   // Slate 500
-
-      const drawDivider = (y: number) => {
-        doc.setDrawColor(226, 232, 240);
-        doc.setLineWidth(0.3);
-        doc.line(marginX, y, rightX, y);
-      };
-
-      const drawTopBrandBar = (heightMm = 10) => {
-        doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.rect(-1, -1, pageWidth + 2, heightMm + 1, 'F');
-      };
-
-      // Top band branding strip (full edge-to-edge width on Letter and A4)
-      drawTopBrandBar(10);
-
-      // Company Name header & Meta details
-      const compName = safeStr(user.companyName, 'Business Solutions').toUpperCase();
-      drawPdfText(doc, compName, marginX, 25, { fontSize: 16, fontStyle: 'bold', color: primaryColor, maxWidthMm: 100 });
-      drawPdfText(doc, safeStr(user.address, 'Administrative Headquarters'), marginX, 31, { fontSize: 9, color: grayText, maxWidthMm: 105 });
-      drawPdfText(doc, `Phone: ${safeStr(user.phone, '-')} | Email: ${safeStr(user.email, '-')}`, marginX, 36, { fontSize: 9, color: grayText, maxWidthMm: 105 });
-      if (user.taxNumber) {
-        drawPdfText(doc, `TRN / Tax Ref ID: ${user.taxNumber}`, marginX, 41, { fontSize: 9, fontStyle: 'bold', color: primaryColor });
-      }
-
-      // Statement Header Info Right Column
-      drawPdfText(doc, 'CUSTOMER LEDGER STATEMENT', rightX, 25, { fontSize: 14, fontStyle: 'bold', color: darkNeutral, align: 'right' });
-      drawPdfText(doc, `Run Date: ${new Date().toISOString().split('T')[0]}`, rightX, 31, { fontSize: 9, color: grayText, align: 'right' });
-      drawPdfText(doc, `Account Code: ${safeStr(cust.id)}`, rightX, 36, { fontSize: 9, color: grayText, align: 'right' });
-
-      drawDivider(48);
-
-      // Billed To Column
-      drawPdfText(doc, 'STATEMENT ISSUED FOR (CLIENT)', marginX, 56, { fontSize: 10, fontStyle: 'bold', color: grayText });
-      drawPdfText(doc, safeStr(cust.name, 'Customer'), marginX, 62, { fontSize: 12, fontStyle: 'bold', color: darkNeutral, maxWidthMm: 100 });
-
-      let yOffset = 67;
-      if (cust.phone) {
-        drawPdfText(doc, `Phone: ${cust.phone}`, marginX, yOffset, { fontSize: 9, color: grayText, maxWidthMm: 100 });
-        yOffset += 5;
-      }
-      if (cust.email) {
-        drawPdfText(doc, `Email: ${cust.email}`, marginX, yOffset, { fontSize: 9, color: grayText, maxWidthMm: 100 });
-        yOffset += 5;
-      }
-      if (cust.address) {
-        drawPdfText(doc, `Address: ${cust.address}`, marginX, yOffset, { fontSize: 9, color: grayText, maxWidthMm: 100 });
-        yOffset += 5;
-      }
-
-      // Outstanding Box on the Right Section
-      const boxW = 72;
-      const boxX = rightX - boxW;
-      doc.setFillColor(lightNeutral[0], lightNeutral[1], lightNeutral[2]);
-      doc.rect(boxX, 52, boxW, 24, 'F');
-      
-      const totalDebits = timeline.reduce((sum, item) => sum + safeNum(item.debit), 0);
-      const totalCredits = timeline.reduce((sum, item) => sum + safeNum(item.credit), 0);
-      const finalBal = totalDebits - totalCredits;
-
-      drawPdfText(doc, 'NET RECONCILED OUTSTANDING', boxX + 4, 58, { fontSize: 8, fontStyle: 'bold', color: grayText });
-      drawPdfText(doc, `${symbol}${finalBal.toFixed(2)}`, boxX + 4, 66, {
-        fontSize: 14,
-        fontStyle: 'bold',
-        color: finalBal > 0 ? [190, 24, 74] : [5, 150, 105],
-      });
-      drawPdfText(doc, 'Net Balance Receivable / Due', boxX + 4, 71, { fontSize: 7.5, color: grayText });
-
-      // Stats Summary Box bar
-      let currentY = Math.max(88, yOffset + 6);
-      doc.setFillColor(241, 245, 249);
-      doc.rect(marginX, currentY, contentWidth, 12, 'F');
-      
-      doc.setFont('Helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(darkNeutral[0], darkNeutral[1], darkNeutral[2]);
-      doc.text('Total Purchases (Debits):', marginX + 3, currentY + 7.5);
-      const label1Width = doc.getTextWidth('Total Purchases (Debits):');
-      doc.setFont('Helvetica', 'normal');
-      doc.text(`${symbol}${totalDebits.toFixed(2)}`, marginX + 3 + label1Width + 3, currentY + 7.5);
-
-      doc.setFont('Helvetica', 'bold');
-      doc.text('Total Payments Received (Credits):', marginX + 92, currentY + 7.5);
-      const label2Width = doc.getTextWidth('Total Payments Received (Credits):');
-      doc.setFont('Helvetica', 'normal');
-      doc.text(`${symbol}${totalCredits.toFixed(2)}`, marginX + 92 + label2Width + 3, currentY + 7.5);
-
-      currentY += 18;
-
-      const colDebitX = pageWidth - 96;
-      const colCreditX = pageWidth - 60;
-      const colBalX = rightX - 3;
-
-      // Table draw setup
-      const drawLedgerHeader = (y: number) => {
-        doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.rect(marginX, y, contentWidth, 8, 'F');
-        drawPdfText(doc, 'Date', marginX + 3, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255] });
-        drawPdfText(doc, 'Transaction / Voucher Details', marginX + 27, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255] });
-        drawPdfText(doc, 'Debit (+)', colDebitX, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255], align: 'right' });
-        drawPdfText(doc, 'Credit (-)', colCreditX, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255], align: 'right' });
-        drawPdfText(doc, 'Balance Due', colBalX, y + 5.5, { fontSize: 9, fontStyle: 'bold', color: [255, 255, 255], align: 'right' });
-      };
-
-      drawLedgerHeader(currentY);
-      currentY += 8;
-
-      timeline.forEach((item, index) => {
-        if (currentY > pageHeight - 28) {
-          doc.addPage();
-          drawTopBrandBar(6);
-          currentY = 18;
-          drawLedgerHeader(currentY);
-          currentY += 8;
-        }
-
-        if (index % 2 === 1) {
-          doc.setFillColor(248, 250, 252);
-          doc.rect(marginX, currentY, contentWidth, 8, 'F');
-        }
-
-        drawPdfText(doc, safeStr(item.date, '-'), marginX + 3, currentY + 5.5, { fontSize: 8, color: darkNeutral });
-        drawPdfText(doc, safeStr(item.description, 'Entry'), marginX + 27, currentY + 5.5, { fontSize: 8, color: darkNeutral, maxWidthMm: 62 });
-
-        const debitAmt = safeNum(item.debit);
-        const creditAmt = safeNum(item.credit);
-        const runBal = safeNum(item.runningBalance);
-
-        if (debitAmt > 0) {
-          drawPdfText(doc, `+${symbol}${debitAmt.toFixed(2)}`, colDebitX, currentY + 5.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
-        } else {
-          drawPdfText(doc, '-', colDebitX, currentY + 5.5, { fontSize: 8, color: darkNeutral, align: 'right' });
-        }
-
-        if (creditAmt > 0) {
-          drawPdfText(doc, `-${symbol}${creditAmt.toFixed(2)}`, colCreditX, currentY + 5.5, { fontSize: 8, fontStyle: 'bold', color: [16, 185, 129], align: 'right' });
-        } else {
-          drawPdfText(doc, '-', colCreditX, currentY + 5.5, { fontSize: 8, color: darkNeutral, align: 'right' });
-        }
-
-        drawPdfText(doc, `${symbol}${runBal.toFixed(2)}`, colBalX, currentY + 5.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
-        currentY += 8;
-      });
-
-      // SECTION: PRODUCT-WISE STOCK RETURNED DETAILS SUMMARY
-      const returnRecords = timeline.filter(t => t.type === 'stock_return');
-      if (returnRecords.length > 0) {
-        currentY += 10;
-        if (currentY > pageHeight - 50) {
-          doc.addPage();
-          drawTopBrandBar(6);
-          currentY = 18;
-        }
-
-        drawPdfText(doc, 'ITEMIZED STOCK RETURNS LOG (RETURNS SUMMARY & VALUES)', marginX, currentY, { fontSize: 10, fontStyle: 'bold', color: primaryColor });
-        currentY += 4;
-        doc.setDrawColor(200, 200, 200);
-        doc.line(marginX, currentY, rightX, currentY);
-        currentY += 4;
-
-        const productReturnedMap: Record<string, { productName: string, totalQty: number, avgPrice: number, totalAmount: number }> = {};
-        returnRecords.forEach(r => {
-          const rawReturn = r.rawObject as CustomerReturn;
-          (rawReturn?.items || []).forEach(item => {
-            const key = item.productId || item.productName;
-            const qty = safeNum(item.quantity, 1);
-            const tot = safeNum(item.total, 0);
-            if (productReturnedMap[key]) {
-              productReturnedMap[key].totalQty += qty;
-              productReturnedMap[key].totalAmount += tot;
-              productReturnedMap[key].avgPrice = productReturnedMap[key].totalQty > 0 ? productReturnedMap[key].totalAmount / productReturnedMap[key].totalQty : 0;
-            } else {
-              productReturnedMap[key] = {
-                productName: safeStr(item.productName, 'Returned Item'),
-                totalQty: qty,
-                avgPrice: safeNum(item.price, 0),
-                totalAmount: tot
-              };
-            }
-          });
-        });
-
-        doc.setFillColor(241, 245, 249);
-        doc.rect(marginX, currentY, contentWidth, 7, 'F');
-        drawPdfText(doc, 'Returned Product Description', marginX + 3, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral });
-        drawPdfText(doc, 'Quantity Returned', colDebitX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
-        drawPdfText(doc, 'Refund Rate', colCreditX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
-        drawPdfText(doc, 'Refund Amount Credited', colBalX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
-        currentY += 7;
-
-        Object.values(productReturnedMap).forEach((p, idx) => {
-          if (currentY > pageHeight - 24) {
-            doc.addPage();
-            drawTopBrandBar(6);
-            currentY = 18;
-          }
-          if (idx % 2 === 1) {
-            doc.setFillColor(248, 250, 252);
-            doc.rect(marginX, currentY, contentWidth, 6, 'F');
-          }
-          drawPdfText(doc, p.productName, marginX + 3, currentY + 4.5, { fontSize: 8, color: darkNeutral, maxWidthMm: 82 });
-          drawPdfText(doc, String(p.totalQty), colDebitX, currentY + 4.5, { fontSize: 8, color: darkNeutral, align: 'right' });
-          drawPdfText(doc, `${symbol}${p.avgPrice.toFixed(2)}`, colCreditX, currentY + 4.5, { fontSize: 8, color: darkNeutral, align: 'right' });
-          drawPdfText(doc, `${symbol}${p.totalAmount.toFixed(2)}`, colBalX, currentY + 4.5, { fontSize: 8, fontStyle: 'bold', color: darkNeutral, align: 'right' });
-          currentY += 6;
-        });
-
-        drawDivider(currentY + 2);
-      }
-
-      const footerY = pageHeight - 11;
-      drawPdfText(doc, 'Official accounts ledger statement file. Compiled programmatically.', marginX, footerY, { fontSize: 7.5, color: [148, 163, 184] });
-      drawPdfText(doc, `Page 1 | ${safeStr(user.companyName)}`, rightX, footerY, { fontSize: 7.5, color: [148, 163, 184], align: 'right' });
-
-      saveOrPreviewPdf(doc, `Statement_${safeStr(cust.name, 'Customer').replace(/\s+/g, '_')}.pdf`, false);
+      saveOrPreviewPdf(doc, `Customer_Statement_${safeName}_${today}.pdf`);
     } catch (err) {
-      console.error('Failed to export statement PDF:', err);
+      console.error('Failed to export customer statement PDF:', err);
     }
+  };
+
+  const openCustomerStatementPdf = (cust: Customer) => {
+    try {
+      const today = new Date().toISOString().split('T')[0];
+      const safeName = safeStr(cust.name, 'Customer').replace(/\s+/g, '_');
+      const filename = `Customer_Statement_${safeName}_${today}.pdf`;
+      const doc = buildCustomerAccountStatementPdfDoc({
+        customer: cust,
+        invoices: getInvoices(user.id),
+        customerPayments: getCustomerPayments(user.id, cust.id),
+        customerReturns: getCustomerReturns(user.id, cust.id),
+        tenant: user,
+        showLogo: true,
+        language: user.language,
+      });
+      const payload = createPdfPreviewPayload(doc, filename);
+      const totals = computeCustomerStatementTotals(cust.id);
+
+      setFullScreenPdfState(prev => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+        }
+        return {
+          customer: cust,
+          pdfLanguage: user.language,
+          payload,
+          statementSummary: {
+            title: `${getPdfLabels(user.language).customerStmtTitle} — ${cust.name}`,
+            subtitle: `${user.companyName || 'Account Ledger'} • ${cust.id}`,
+            docRef: `${cust.id} (${today})`,
+            customerName: cust.name,
+            customerPhone: cust.phone || '',
+            customerEmail: cust.email || '',
+            totalBilled: totals.totalBilled,
+            totalCredits: totals.totalCredits,
+            netBalance: totals.netBalance,
+            onDownload: (langOverride?: Language) => generateStatementPDF(cust, langOverride || user.language),
+          },
+        };
+      });
+    } catch (err) {
+      console.error('Failed to preview customer statement PDF:', err);
+    }
+  };
+
+  const openAllCustomersStatementPdf = (targetCustomers: Customer[], filterLabel: string) => {
+    try {
+      const today = new Date().toISOString().split('T')[0];
+      const filename = `Customers_Receivables_Statement_${today}.pdf`;
+      const allInvs = getInvoices(user.id);
+      const allPays = getCustomerPayments(user.id);
+      const allRets = getCustomerReturns(user.id);
+
+      const doc = buildCustomersDirectoryStatementPdfDoc({
+        customers: targetCustomers,
+        invoices: allInvs,
+        customerPayments: allPays,
+        customerReturns: allRets,
+        tenant: user,
+        filterLabel,
+        showLogo: true,
+        language: user.language,
+      });
+      const payload = createPdfPreviewPayload(doc, filename);
+
+      let totalBilled = 0;
+      let totalCredits = 0;
+      let netReceivable = 0;
+      targetCustomers.forEach(c => {
+        const s = computeCustomerStatementTotals(c.id);
+        totalBilled += s.totalBilled;
+        totalCredits += s.totalCredits;
+        netReceivable += Math.max(0, s.netBalance);
+      });
+
+      setFullScreenPdfState(prev => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+        }
+        return {
+          pdfLanguage: user.language,
+          directoryArgs: { targetCustomers, filterLabel },
+          payload,
+          statementSummary: {
+            title: getPdfLabels(user.language).customersDirTitle,
+            subtitle: `${user.companyName || 'Business'} • ${filterLabel}`,
+            docRef: `CUST-${today.replace(/-/g, '')}`,
+            customerName: `${targetCustomers.length} Customers (${filterLabel})`,
+            totalBilled,
+            totalCredits,
+            netBalance: netReceivable,
+            onDownload: (langOverride?: Language) => {
+              const dlDoc = buildCustomersDirectoryStatementPdfDoc({
+                customers: targetCustomers,
+                invoices: getInvoices(user.id),
+                customerPayments: getCustomerPayments(user.id),
+                customerReturns: getCustomerReturns(user.id),
+                tenant: user,
+                filterLabel,
+                showLogo: true,
+                language: langOverride || user.language,
+              });
+              saveOrPreviewPdf(dlDoc, filename);
+            },
+          },
+        };
+      });
+    } catch (err) {
+      console.error('Failed to preview customers directory statement PDF:', err);
+    }
+  };
+
+  const switchCustomersPdfLanguage = (nextLang: Language) => {
+    if (!fullScreenPdfState) return;
+    try {
+      if (fullScreenPdfState.invoice) {
+        const inv = fullScreenPdfState.invoice;
+        const cust = fullScreenPdfState.customer;
+        const doc = buildInvoicePdfDoc({
+          invoice: inv,
+          tenant: user,
+          customer: cust,
+          showLogo: true,
+          language: nextLang,
+        });
+        const nextPayload = createPdfPreviewPayload(doc, fullScreenPdfState.payload.filename);
+        setFullScreenPdfState(prev => {
+          if (!prev) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return { ...prev, pdfLanguage: nextLang, payload: nextPayload };
+        });
+      } else if (fullScreenPdfState.directoryArgs && fullScreenPdfState.statementSummary) {
+        const { targetCustomers, filterLabel } = fullScreenPdfState.directoryArgs;
+        const doc = buildCustomersDirectoryStatementPdfDoc({
+          customers: targetCustomers,
+          invoices: getInvoices(user.id),
+          customerPayments: getCustomerPayments(user.id),
+          customerReturns: getCustomerReturns(user.id),
+          tenant: user,
+          filterLabel,
+          showLogo: true,
+          language: nextLang,
+        });
+        const nextPayload = createPdfPreviewPayload(doc, fullScreenPdfState.payload.filename);
+        setFullScreenPdfState(prev => {
+          if (!prev || !prev.statementSummary) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return {
+            ...prev,
+            pdfLanguage: nextLang,
+            payload: nextPayload,
+            statementSummary: {
+              ...prev.statementSummary,
+              title: getPdfLabels(nextLang).customersDirTitle,
+            },
+          };
+        });
+      } else if (fullScreenPdfState.customer && fullScreenPdfState.statementSummary) {
+        const cust = fullScreenPdfState.customer;
+        const doc = buildCustomerAccountStatementPdfDoc({
+          customer: cust,
+          invoices: getInvoices(user.id),
+          customerPayments: getCustomerPayments(user.id, cust.id),
+          customerReturns: getCustomerReturns(user.id, cust.id),
+          tenant: user,
+          showLogo: true,
+          language: nextLang,
+        });
+        const nextPayload = createPdfPreviewPayload(doc, fullScreenPdfState.payload.filename);
+        setFullScreenPdfState(prev => {
+          if (!prev || !prev.statementSummary) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return {
+            ...prev,
+            pdfLanguage: nextLang,
+            payload: nextPayload,
+            statementSummary: {
+              ...prev.statementSummary,
+              title: `${getPdfLabels(nextLang).customerStmtTitle} — ${cust.name}`,
+            },
+          };
+        });
+      }
+    } catch (err) {
+      console.error('Failed to switch Customer PDF language:', err);
+    }
+  };
+
+  const renderFullScreenPdfModal = () => {
+    if (!fullScreenPdfState) return null;
+
+    if (fullScreenPdfState.statementSummary) {
+      const summary = fullScreenPdfState.statementSummary;
+      return (
+        <FullScreenPdfPreview
+          pdfPayload={fullScreenPdfState.payload}
+          title={summary.title}
+          subtitle={summary.subtitle}
+          language={user.language}
+          pdfLanguage={fullScreenPdfState.pdfLanguage}
+          onChangePdfLanguage={switchCustomersPdfLanguage}
+          onBack={closeFullScreenPdfPreview}
+          onDownload={() => summary.onDownload(fullScreenPdfState.pdfLanguage)}
+          shareContext={{
+            documentType: 'customer',
+            invoiceNumber: summary.docRef,
+            customerName: summary.customerName || 'Customer',
+            customerPhone: summary.customerPhone || '',
+            customerEmail: summary.customerEmail || '',
+            companyName: user.companyName,
+            currency: user.currency,
+            totalFormatted: `${currencySymbol}${summary.totalBilled.toFixed(2)}`,
+            paidFormatted: `${currencySymbol}${summary.totalCredits.toFixed(2)}`,
+            balanceFormatted: `${currencySymbol}${Math.max(0, summary.netBalance).toFixed(2)}`,
+          }}
+        />
+      );
+    }
+
+    const previewInv = fullScreenPdfState.invoice;
+    if (!previewInv) return null;
+    const cust = fullScreenPdfState.customer;
+    const balDue = previewInv.status === 'normal'
+      ? 0
+      : (previewInv.balanceDue !== undefined ? previewInv.balanceDue : (previewInv.status === 'paid' ? 0 : previewInv.total));
+    const shareUrl = `${getBaseAppUrl()}/?invoiceId=${previewInv.id}`;
+
+    return (
+      <FullScreenPdfPreview
+        pdfPayload={fullScreenPdfState.payload}
+        title={`Invoice #${previewInv.invoiceNumber}`}
+        subtitle={cust?.name || previewInv.customerName}
+        language={user.language}
+        pdfLanguage={fullScreenPdfState.pdfLanguage}
+        onChangePdfLanguage={switchCustomersPdfLanguage}
+        onBack={closeFullScreenPdfPreview}
+        onDownload={() => generateInvoicePDF(previewInv, cust, fullScreenPdfState.pdfLanguage)}
+        onPrint={quickInvoiceView?.id === previewInv.id ? () => window.print() : undefined}
+        shareContext={{
+          invoiceId: previewInv.id,
+          invoiceNumber: previewInv.invoiceNumber,
+          customerName: cust?.name || previewInv.customerName || 'Customer',
+          customerPhone: cust?.phone || '',
+          customerEmail: cust?.email || '',
+          companyName: user.companyName,
+          currency: user.currency,
+          totalFormatted: `${currencySymbol}${previewInv.total.toFixed(2)}`,
+          balanceFormatted: `${currencySymbol}${balDue.toFixed(2)}`,
+          isNormalInvoice: previewInv.status === 'normal',
+          shareUrl,
+        }}
+      />
+    );
   };
 
   const shareOnWhatsApp = (inv: Invoice, cust: Customer) => {
@@ -419,10 +515,39 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
 
   // Payments & Returns Input Form States
   const [showAddPaymentModal, setShowAddPaymentModal] = useState(false);
+  const [duesPayCustomerId, setDuesPayCustomerId] = useState<string | null>(null);
+  const [paymentAllocationTarget, setPaymentAllocationTarget] = useState<string>('fifo');
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [payMethod, setPayMethod] = useState<'cash' | 'card' | 'bank' | 'other'>('cash');
   const [paymentNotes, setPaymentNotes] = useState('');
+  const [paymentError, setPaymentError] = useState('');
+
+  const openCustomerPaymentModal = (custId: string, preselectedInvoiceId?: string) => {
+    const custOpenInvoices = getInvoices(user.id).filter(inv => {
+      if (inv.customerId !== custId || inv.status === 'normal' || inv.status === 'paid') return false;
+      const paid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+      const due = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, (Number(inv.total) || 0) - paid);
+      return due > 0.005;
+    });
+    setPaymentAmount('');
+    setPaymentNotes('');
+    setPaymentError('');
+    setPaymentDate(new Date().toISOString().split('T')[0]);
+    setPayMethod('cash');
+    if (preselectedInvoiceId) {
+      setPaymentAllocationTarget(preselectedInvoiceId);
+    } else if (custOpenInvoices.length > 0) {
+      setPaymentAllocationTarget('fifo');
+    } else {
+      setPaymentAllocationTarget('general');
+    }
+    if (selectedProfileCustomerId === custId) {
+      setShowAddPaymentModal(true);
+    } else {
+      setDuesPayCustomerId(custId);
+    }
+  };
 
   const [showAddReturnModal, setShowAddReturnModal] = useState(false);
   const [returnProductId, setReturnProductId] = useState('');
@@ -536,6 +661,281 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
 
   const isRtl = user.language === 'ar' || user.language === 'ur';
 
+  const renderRecordPaymentModal = (targetCustomerId: string, onClose: () => void) => {
+    const targetCust = customers.find(c => c.id === targetCustomerId);
+    const custOpenInvoices = getInvoices(user.id)
+      .filter(inv => {
+        if (inv.customerId !== targetCustomerId || inv.status === 'normal' || inv.status === 'paid') return false;
+        const paid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+        const due = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, (Number(inv.total) || 0) - paid);
+        return due > 0.005;
+      })
+      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+    const totalOpenDues = custOpenInvoices.reduce((sum, inv) => {
+      const paid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+      const due = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, (Number(inv.total) || 0) - paid);
+      return sum + due;
+    }, 0);
+
+    const specificInv =
+      paymentAllocationTarget !== 'fifo' && paymentAllocationTarget !== 'general'
+        ? custOpenInvoices.find(i => i.id === paymentAllocationTarget)
+        : undefined;
+    const specificDue = specificInv
+      ? specificInv.balanceDue !== undefined
+        ? Number(specificInv.balanceDue) || 0
+        : Math.max(0, (Number(specificInv.total) || 0) - (Number(specificInv.amountPaid) || 0))
+      : 0;
+
+    const referenceDue = specificInv ? specificDue : totalOpenDues;
+    const enteringAmt = Math.max(0, parseFloat(paymentAmount) || 0);
+    const projectedDue = Math.max(0, Math.round((referenceDue - enteringAmt) * 100) / 100);
+
+    return (
+      <div className="fixed inset-0 z-[120] flex items-center justify-center p-4">
+        <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm" onClick={onClose} />
+
+        <motion.div
+          initial={{ opacity: 0, scale: 0.95 }}
+          animate={{ opacity: 1, scale: 1 }}
+          className="bg-slate-900 border border-emerald-500/35 rounded-2xl shadow-2xl max-w-md w-full p-5 sm:p-6 relative z-10 overflow-hidden text-xs text-slate-300 font-sans max-h-[92vh] overflow-y-auto"
+        >
+          <div className="flex items-start justify-between gap-3 mb-4 border-b border-slate-800 pb-3">
+            <div>
+              <h3 className="text-base font-extrabold text-white flex items-center gap-1.5">
+                <CreditCard className="w-5 h-5 text-emerald-400" />
+                <span>{user.language === 'ur' ? 'جزوی یا مکمل بقایا ادائیگی وصول کریں' : 'Receive Partial / Full Dues'}</span>
+              </h3>
+              {targetCust && (
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Customer: <strong className="text-white">{targetCust.name}</strong>
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {custOpenInvoices.length > 0 && (
+            <div className="grid grid-cols-2 gap-2.5 bg-slate-950/75 border border-slate-800 rounded-xl p-3 mb-4">
+              <div>
+                <span className="text-[9px] uppercase text-slate-500 font-bold block">Open Unpaid Invoices</span>
+                <span className="font-mono font-extrabold text-white text-sm">{custOpenInvoices.length}</span>
+              </div>
+              <div className="text-right">
+                <span className="text-[9px] uppercase text-slate-500 font-bold block">
+                  {specificInv ? `Due on #${specificInv.invoiceNumber}` : 'Total Outstanding Dues'}
+                </span>
+                <span className="font-mono font-black text-rose-400 text-sm">
+                  {currencySymbol}{referenceDue.toFixed(2)}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setPaymentError('');
+              const amt = parseFloat(paymentAmount);
+              if (isNaN(amt) || amt <= 0) {
+                setPaymentError(user.language === 'ur' ? 'براہ کرم 0 سے زیادہ درست رقم درج کریں۔' : 'Enter a valid amount greater than 0.');
+                return;
+              }
+
+              if (paymentAllocationTarget === 'general' || custOpenInvoices.length === 0) {
+                addCustomerPayment(user.id, {
+                  customerId: targetCustomerId,
+                  amount: amt,
+                  date: paymentDate,
+                  paymentMethod: payMethod,
+                  referenceNote: paymentNotes
+                });
+              } else if (paymentAllocationTarget === 'fifo') {
+                recordCustomerDuesFifoPayment(
+                  user.id,
+                  targetCustomerId,
+                  amt,
+                  payMethod,
+                  paymentDate,
+                  paymentNotes
+                );
+              } else {
+                if (amt > specificDue + 0.01) {
+                  setPaymentError(
+                    user.language === 'ur'
+                      ? `رقم اس انوائس کے بقایا (${currencySymbol}${specificDue.toFixed(2)}) سے زیادہ ہے، براہ کرم Auto-Settle منتخب کریں۔`
+                      : `Amount exceeds invoice due (${currencySymbol}${specificDue.toFixed(2)}). Choose Auto-Settle (FIFO) to spread across multiple invoices.`
+                  );
+                  return;
+                }
+                recordInvoicePartialPayment(
+                  user.id,
+                  paymentAllocationTarget,
+                  amt,
+                  payMethod,
+                  paymentDate,
+                  paymentNotes
+                );
+              }
+
+              pushServerSync().catch(() => {});
+              setPaymentAmount('');
+              setPaymentNotes('');
+              setPaymentError('');
+              onClose();
+              handleRefresh();
+            }}
+            className="space-y-4 font-sans"
+          >
+            {custOpenInvoices.length > 0 && (
+              <div className="space-y-1">
+                <label className="font-bold text-slate-400">Apply Payment To</label>
+                <select
+                  value={paymentAllocationTarget}
+                  onChange={(e) => {
+                    setPaymentAllocationTarget(e.target.value);
+                    setPaymentError('');
+                  }}
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3.5 py-2.5 text-white cursor-pointer outline-none"
+                >
+                  <option value="fifo">
+                    ⚡ Auto-Settle Oldest Invoices First (FIFO — {currencySymbol}{totalOpenDues.toFixed(2)})
+                  </option>
+                  {custOpenInvoices.map(inv => {
+                    const p = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+                    const d = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, (Number(inv.total) || 0) - p);
+                    return (
+                      <option key={inv.id} value={inv.id}>
+                        📄 Invoice #{inv.invoiceNumber} ({inv.date}) — Due: {currencySymbol}{d.toFixed(2)}
+                      </option>
+                    );
+                  })}
+                  <option value="general">💳 General On-Account Receipt (Unallocated)</option>
+                </select>
+              </div>
+            )}
+
+            {/* Amount input + quick presets */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="font-bold text-slate-400">Payment Amount ({currencySymbol.trim() || user.currency}) *</label>
+                {referenceDue > 0 && (
+                  <div className="flex gap-1">
+                    {[
+                      { label: '25%', val: Math.round(referenceDue * 0.25 * 100) / 100 },
+                      { label: '50%', val: Math.round(referenceDue * 0.5 * 100) / 100 },
+                      { label: 'Full Due', val: Math.round(referenceDue * 100) / 100 },
+                    ].map(preset => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setPaymentAmount(String(preset.val));
+                          setPaymentError('');
+                        }}
+                        className="px-2 py-0.5 bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white rounded text-[9px] font-bold transition cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                required
+                placeholder={referenceDue > 0 ? `Enter partial or full (Due: ${referenceDue.toFixed(2)})` : '0.00'}
+                value={paymentAmount}
+                onChange={(e) => {
+                  setPaymentAmount(e.target.value);
+                  setPaymentError('');
+                }}
+                className="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-xl px-4 py-2.5 text-white font-mono text-sm font-bold outline-none"
+              />
+            </div>
+
+            {referenceDue > 0 && enteringAmt > 0 && paymentAllocationTarget !== 'general' && (
+              <div className="flex justify-between items-center bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-2 text-[11px]">
+                <span className="text-emerald-400 font-bold">Receiving: <strong className="font-mono">{currencySymbol}{enteringAmt.toFixed(2)}</strong></span>
+                <span className="text-amber-400 font-bold">Remaining Due: <strong className="font-mono">{currencySymbol}{projectedDue.toFixed(2)}</strong></span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              {/* Date input */}
+              <div className="space-y-1">
+                <label className="font-bold text-slate-400">Payment Date *</label>
+                <input
+                  type="date"
+                  required
+                  value={paymentDate}
+                  onChange={(e) => setPaymentDate(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2.5 text-white font-mono outline-none"
+                />
+              </div>
+
+              {/* Method selector */}
+              <div className="space-y-1">
+                <label className="font-bold text-slate-400">Payment Method *</label>
+                <select
+                  value={payMethod}
+                  onChange={(e) => setPayMethod(e.target.value as any)}
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2.5 text-white capitalize cursor-pointer outline-none"
+                >
+                  <option value="cash">{t.cash}</option>
+                  <option value="bank">{t.bank}</option>
+                  <option value="card">{t.card}</option>
+                  <option value="other">{t.other}</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Note references */}
+            <div className="space-y-1">
+              <label className="font-bold text-slate-400">Reference Note / Installment Memo</label>
+              <input
+                type="text"
+                placeholder="e.g. Partial cash installment, Bank slip #9482"
+                value={paymentNotes}
+                onChange={(e) => setPaymentNotes(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-white outline-none"
+              />
+            </div>
+
+            {paymentError && (
+              <p className="text-[11px] text-rose-400 font-semibold">{paymentError}</p>
+            )}
+
+            <div className="flex gap-2.5 justify-end pt-2 text-[11px] font-semibold font-sans">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2.5 bg-slate-850 hover:bg-slate-800 rounded-xl text-slate-300 transition cursor-pointer font-bold"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl font-bold hover:shadow-lg transition cursor-pointer"
+              >
+                {user.language === 'ur' ? 'رقم وصولی محفوظ کریں' : 'Record Receipt'}
+              </button>
+            </div>
+          </form>
+        </motion.div>
+      </div>
+    );
+  };
+
   // -------------------------------------------------------------
   // CUSTOMER PROFILE STUDIO & PURCHASE OVERVIEW ENVIRONMENT
   // -------------------------------------------------------------
@@ -607,19 +1007,36 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
         rawObject: inv
       });
 
-      // Add Invoice Payments as credit entries (payment received)
-      const amtPaid = inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0);
-      if (amtPaid > 0) {
-        ledgerTimeline.push({
-          id: `inv-pay-${inv.id}`,
-          date: inv.date,
-          type: 'invoice_payment',
-          description: `${user.language === 'ur' ? 'انوائس کی چکوتی ادائیگی' : 'Payment for Invoice'} ${inv.invoiceNumber}`,
-          debit: 0,
-          credit: amtPaid,
-          referenceId: inv.id,
-          rawObject: inv
+      // Add Invoice Payments as credit entries (split by installment history when available)
+      if (inv.paymentHistory && inv.paymentHistory.length > 0) {
+        inv.paymentHistory.forEach((inst) => {
+          if ((Number(inst.amount) || 0) > 0) {
+            ledgerTimeline.push({
+              id: `inv-pay-${inv.id}-${inst.id}`,
+              date: inst.date || inv.date,
+              type: 'invoice_payment',
+              description: `${user.language === 'ur' ? 'انوائس جزوی/مکمل ادائیگی' : 'Payment for Invoice'} ${inv.invoiceNumber} (${inst.method.toUpperCase()})${inst.note ? ' — ' + inst.note : ''}`,
+              debit: 0,
+              credit: Number(inst.amount) || 0,
+              referenceId: inv.id,
+              rawObject: inv
+            });
+          }
         });
+      } else {
+        const amtPaid = inv.amountPaid !== undefined ? inv.amountPaid : (inv.status === 'paid' ? inv.total : 0);
+        if (amtPaid > 0) {
+          ledgerTimeline.push({
+            id: `inv-pay-${inv.id}`,
+            date: inv.date,
+            type: 'invoice_payment',
+            description: `${user.language === 'ur' ? 'انوائس کی چکوتی ادائیگی' : 'Payment for Invoice'} ${inv.invoiceNumber}`,
+            debit: 0,
+            credit: amtPaid,
+            referenceId: inv.id,
+            rawObject: inv
+          });
+        }
       }
     });
 
@@ -908,6 +1325,14 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={() => openCustomerStatementPdf(profileCust)}
+                className="mt-2.5 w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl transition font-extrabold flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-indigo-950/40"
+              >
+                <FileText className="w-4 h-4" />
+                <span>{user.language === 'ur' ? 'کسٹمر اسٹیٹمنٹ PDF دیکھیں / شیئر کریں' : 'Customer Statement PDF'}</span>
+              </button>
             </div>
 
             {/* 2. DIRECT PORTAL ACCESS MANAGEMENT */}
@@ -1248,7 +1673,7 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
 
                     <div className="flex flex-wrap gap-2">
                       <button
-                        onClick={() => setShowAddPaymentModal(true)}
+                        onClick={() => openCustomerPaymentModal(profileCust.id)}
                         className="px-4 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-bold rounded-xl text-xs transition shadow-lg flex items-center gap-1.5 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
@@ -1271,11 +1696,12 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                       </button>
 
                       <button
-                        onClick={() => generateStatementPDF(profileCust, ledgerWithBalances)}
-                        className="px-4 py-2 bg-slate-800 hover:bg-slate-750 text-indigo-400 font-bold rounded-xl text-xs transition flex items-center gap-1.5 cursor-pointer border border-indigo-900/30"
+                        type="button"
+                        onClick={() => openCustomerStatementPdf(profileCust)}
+                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs transition flex items-center gap-1.5 cursor-pointer shadow-lg shadow-indigo-950/40"
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>{user.language === 'ur' ? 'اسٹیٹمنٹ ڈاؤن لوڈ' : 'Download PDF Statement'}</span>
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>{user.language === 'ur' ? 'اسٹیٹمنٹ PDF دیکھیں و شیئر کریں' : 'View & Share Statement PDF'}</span>
                       </button>
                     </div>
                   </div>
@@ -1601,6 +2027,20 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
 
                               <td className="py-3 px-4 text-right">
                                 <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                                  {inv.status !== 'normal' && inv.status !== 'paid' && ((inv.balanceDue !== undefined ? inv.balanceDue : Math.max(0, inv.total - (inv.amountPaid || 0))) > 0.005) && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openCustomerPaymentModal(profileCust!.id, inv.id);
+                                      }}
+                                      className="p-1 px-2.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 rounded-lg cursor-pointer transition flex items-center gap-1 text-[10px] font-bold"
+                                      title="Receive partial or full dues for this invoice"
+                                    >
+                                      <Wallet className="w-3 h-3" />
+                                      <span>+ Pay</span>
+                                    </button>
+                                  )}
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation();
@@ -1977,112 +2417,8 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
           </div>
         )}
 
-        {/* Modal form to Record a Customer Payment */}
-        {showAddPaymentModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm" onClick={() => setShowAddPaymentModal(false)} />
-
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              className="bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl max-w-sm w-full p-6 relative overflow-hidden text-xs text-slate-300 font-sans"
-            >
-              <h3 className="text-base font-extrabold text-white mb-4 flex items-center gap-1.5 font-sans">
-                <CreditCard className="w-5 h-5 text-emerald-400" />
-                <span>{user.language === 'ur' ? 'گاہک کی ادائیگی درج کریں' : 'Record Customer Payment'}</span>
-              </h3>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const amt = parseFloat(paymentAmount);
-                  if (isNaN(amt) || amt <= 0) return;
-                  addCustomerPayment(user.id, {
-                    customerId: selectedProfileCustomerId!,
-                    amount: amt,
-                    date: paymentDate,
-                    paymentMethod: payMethod,
-                    referenceNote: paymentNotes
-                  });
-                  setPaymentAmount('');
-                  setPaymentNotes('');
-                  setShowAddPaymentModal(false);
-                  handleRefresh();
-                }}
-                className="space-y-4 font-sans"
-              >
-                {/* Amount input */}
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-400">Payment Amount ({user.currency === 'PKR' ? 'Rs' : user.currency === 'AED' ? 'AED' : '$'}) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    required
-                    placeholder="0.00"
-                    value={paymentAmount}
-                    onChange={(e) => setPaymentAmount(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-white"
-                  />
-                </div>
-
-                {/* Date input */}
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-400">Payment Date *</label>
-                  <input
-                    type="date"
-                    required
-                    value={paymentDate}
-                    onChange={(e) => setPaymentDate(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-white font-mono"
-                  />
-                </div>
-
-                {/* Method selector */}
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-400">Payment Method *</label>
-                  <select
-                    value={payMethod}
-                    onChange={(e) => setPayMethod(e.target.value as any)}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-white capitalize cursor-pointer"
-                  >
-                    <option value="cash">{t.cash}</option>
-                    <option value="bank">{t.bank}</option>
-                    <option value="card">{t.card}</option>
-                    <option value="other">{t.other}</option>
-                  </select>
-                </div>
-
-                {/* Note references */}
-                <div className="space-y-1">
-                  <label className="font-bold text-slate-400">Reference Note / Voucher Code</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Bank slip #9482, check voucher"
-                    value={paymentNotes}
-                    onChange={(e) => setPaymentNotes(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-white"
-                  />
-                </div>
-
-                <div className="flex gap-2.5 justify-end pt-3 text-[11px] font-semibold font-sans">
-                  <button
-                    type="button"
-                    onClick={() => setShowAddPaymentModal(false)}
-                    className="px-4 py-2.5 bg-slate-850 hover:bg-slate-800 rounded-xl text-slate-300 transition cursor-pointer font-bold"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl font-bold hover:shadow-lg transition cursor-pointer"
-                  >
-                    Record Receipt
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </div>
-        )}
+        {/* Modal form to Record a Customer Payment (Partial / Full / Invoice-specific / FIFO) */}
+        {showAddPaymentModal && selectedProfileCustomerId && renderRecordPaymentModal(selectedProfileCustomerId, () => setShowAddPaymentModal(false))}
 
         {/* Modal form to Record a Customer Stock Return */}
         {showAddReturnModal && (
@@ -2248,6 +2584,7 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
             </motion.div>
           </div>
         )}
+        {renderFullScreenPdfModal()}
       </div>
     );
   }
@@ -2263,20 +2600,42 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">Maintain global client profiles, contact points, and portal block configurations.</p>
         </div>
-        <button
-          onClick={() => {
-            setEditingItem(null);
-            setName('');
-            setEmail('');
-            setPhone('');
-            setAddress('');
-            setShowAddModal(true);
-          }}
-          className="flex items-center justify-center gap-1.5 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white font-semibold text-xs px-4 py-2.5 rounded-xl transition cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          {t.addCustomer}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {customers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetList = viewTab === 'dues'
+                  ? customersWithDues.map(d => d.customer)
+                  : filteredCustomers;
+                const label = viewTab === 'dues'
+                  ? 'Customers with Dues'
+                  : searchTerm.trim()
+                  ? `Search: ${searchTerm.trim()}`
+                  : 'All Customers';
+                openAllCustomersStatementPdf(targetList, label);
+              }}
+              className="flex items-center justify-center gap-1.5 bg-slate-800 hover:bg-indigo-600 text-indigo-200 hover:text-white border border-indigo-500/30 font-semibold text-xs px-3.5 py-2.5 rounded-xl transition cursor-pointer shadow-sm"
+            >
+              <FileText className="w-4 h-4" />
+              <span>{user.language === 'ur' ? 'کسٹمرز اسٹیٹمنٹ PDF' : 'Customers Statement PDF'}</span>
+            </button>
+          )}
+          <button
+            onClick={() => {
+              setEditingItem(null);
+              setName('');
+              setEmail('');
+              setPhone('');
+              setAddress('');
+              setShowAddModal(true);
+            }}
+            className="flex items-center justify-center gap-1.5 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white font-semibold text-xs px-4 py-2.5 rounded-xl transition cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {t.addCustomer}
+          </button>
+        </div>
       </div>
 
       {/* Sub tabs layout switch */}
@@ -2491,18 +2850,28 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
                       </div>
                     )}
 
-                    {/* Direct Ledger Hub trigger button */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedProfileCustomerId(cust.id);
-                        setProfileTab('all'); // Go straight to the purchases tab!
-                      }}
-                      className="mt-3.5 w-full py-2 bg-indigo-650/15 hover:bg-indigo-600 border border-indigo-500/20 hover:border-transparent text-indigo-300 hover:text-white rounded-xl text-[11px] font-extrabold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1.5 shadow-sm active:scale-95"
-                    >
-                      <Receipt className="w-3.5 h-3.5" />
-                      View Purchases & Profile Ledger
-                    </button>
+                    {/* Direct Ledger Hub & Statement PDF triggers */}
+                    <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedProfileCustomerId(cust.id);
+                          setProfileTab('all'); // Go straight to the purchases tab!
+                        }}
+                        className="w-full py-2 px-2.5 bg-indigo-650/15 hover:bg-indigo-600 border border-indigo-500/20 hover:border-transparent text-indigo-300 hover:text-white rounded-xl text-[11px] font-extrabold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1.5 shadow-sm active:scale-95"
+                      >
+                        <Receipt className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{user.language === 'ur' ? 'لیجر و خریداری' : 'Profile Ledger'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openCustomerStatementPdf(cust)}
+                        className="w-full py-2 px-2.5 bg-slate-800/80 hover:bg-indigo-600 border border-slate-700 hover:border-transparent text-slate-200 hover:text-white rounded-xl text-[11px] font-extrabold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1.5 shadow-sm active:scale-95"
+                      >
+                        <FileText className="w-3.5 h-3.5 shrink-0 text-indigo-400" />
+                        <span className="truncate">{user.language === 'ur' ? 'اسٹیٹمنٹ PDF' : 'Statement PDF'}</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Actions row footer */}
@@ -2781,38 +3150,59 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
 
                       {/* Default action trigger row */}
                       {!isExpanded && (
-                        <div className="mt-5 pt-3.5 border-t border-slate-850 flex items-center justify-between gap-1.5 font-sans">
+                        <div className="mt-5 pt-3.5 border-t border-slate-850 space-y-2 font-sans">
                           <button
                             type="button"
-                            onClick={handleToggleEditDraft}
-                            className="flex-1 py-1.5 px-2 bg-slate-950 hover:bg-slate-900 text-slate-300 hover:text-white border border-slate-800 rounded-lg text-[10px] font-bold transition flex items-center justify-center gap-1 cursor-pointer"
-                            title="Edit message draft specifically for this customer"
+                            onClick={() => openCustomerPaymentModal(item.customer.id)}
+                            className="w-full py-2 px-3 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white rounded-xl text-[11px] font-extrabold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-950/30"
+                            title="Receive partial or full dues payment from this customer"
                           >
-                            <Edit2 className="w-3 h-3" />
-                            <span>{user.language === 'ur' ? 'پیغام تبدیل کریں' : 'Edit Notice'}</span>
+                            <Wallet className="w-3.5 h-3.5" />
+                            <span>{user.language === 'ur' ? 'جزوی / مکمل بقایا وصول کریں' : 'Receive Partial / Full Dues'}</span>
                           </button>
-
-                          <button
-                            type="button"
-                            onClick={handleDirectWhatsApp}
-                            className="py-1.5 px-2.5 bg-emerald-650/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/25 rounded-lg text-[10px] font-extrabold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1"
-                            title="Send pre-filled message on WhatsApp instantly"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5" />
-                            <span>{user.language === 'ur' ? 'واٹس ایپ' : 'WhatsApp'}</span>
-                          </button>
-
-                          {item.customer.email && (
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
                             <button
                               type="button"
-                              onClick={handleDirectEmail}
-                              className="py-1.5 px-2.5 bg-indigo-650/12 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/25 rounded-lg text-[10px] font-semibold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1"
-                              title="Send pre-filled accounts statement notice by email"
+                              onClick={() => openCustomerStatementPdf(item.customer)}
+                              className="py-1.5 px-2.5 bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 rounded-lg text-[10px] font-bold transition flex items-center justify-center gap-1 cursor-pointer"
+                              title="View, Download & Share Customer Statement PDF"
                             >
-                              <Mail className="w-3.5 h-3.5 text-slate-500" />
-                              <span>{user.language === 'ur' ? 'ای میل' : 'Email'}</span>
+                              <FileText className="w-3 h-3" />
+                              <span>{user.language === 'ur' ? 'اسٹیٹمنٹ PDF' : 'Statement PDF'}</span>
                             </button>
-                          )}
+
+                            <button
+                              type="button"
+                              onClick={handleToggleEditDraft}
+                              className="flex-1 py-1.5 px-2 bg-slate-950 hover:bg-slate-900 text-slate-300 hover:text-white border border-slate-800 rounded-lg text-[10px] font-bold transition flex items-center justify-center gap-1 cursor-pointer"
+                              title="Edit message draft specifically for this customer"
+                            >
+                              <Edit2 className="w-3 h-3" />
+                              <span>{user.language === 'ur' ? 'پیغام' : 'Edit Notice'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={handleDirectWhatsApp}
+                              className="py-1.5 px-2.5 bg-emerald-650/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/25 rounded-lg text-[10px] font-extrabold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1"
+                              title="Send pre-filled message on WhatsApp instantly"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              <span>{user.language === 'ur' ? 'واٹس ایپ' : 'WhatsApp'}</span>
+                            </button>
+
+                            {item.customer.email && (
+                              <button
+                                type="button"
+                                onClick={handleDirectEmail}
+                                className="py-1.5 px-2.5 bg-indigo-650/12 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/25 rounded-lg text-[10px] font-semibold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1"
+                                title="Send pre-filled accounts statement notice by email"
+                              >
+                                <Mail className="w-3.5 h-3.5 text-slate-500" />
+                                <span>{user.language === 'ur' ? 'ای میل' : 'Email'}</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -3087,6 +3477,8 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
         </div>
       )}
 
+      {duesPayCustomerId && !selectedProfileCustomerId && renderRecordPaymentModal(duesPayCustomerId, () => setDuesPayCustomerId(null))}
+
       <ConfirmModal
         isOpen={deleteId !== null}
         onClose={() => setDeleteId(null)}
@@ -3104,39 +3496,7 @@ export default function CustomersModule({ user, onRefreshStats }: CustomersModul
         language={user.language}
       />
 
-      {fullScreenPdfState && (() => {
-        const previewInv = fullScreenPdfState.invoice;
-        const cust = fullScreenPdfState.customer;
-        const balDue = previewInv.status === 'normal'
-          ? 0
-          : (previewInv.balanceDue !== undefined ? previewInv.balanceDue : (previewInv.status === 'paid' ? 0 : previewInv.total));
-        const shareUrl = `${getBaseAppUrl()}/?invoiceId=${previewInv.id}`;
-
-        return (
-          <FullScreenPdfPreview
-            pdfPayload={fullScreenPdfState.payload}
-            title={`Invoice #${previewInv.invoiceNumber}`}
-            subtitle={cust?.name || previewInv.customerName}
-            language={user.language}
-            onBack={closeFullScreenPdfPreview}
-            onDownload={() => generateInvoicePDF(previewInv, cust)}
-            onPrint={quickInvoiceView?.id === previewInv.id ? () => window.print() : undefined}
-            shareContext={{
-              invoiceId: previewInv.id,
-              invoiceNumber: previewInv.invoiceNumber,
-              customerName: cust?.name || previewInv.customerName || 'Customer',
-              customerPhone: cust?.phone || '',
-              customerEmail: cust?.email || '',
-              companyName: user.companyName,
-              currency: user.currency,
-              totalFormatted: `${currencySymbol}${previewInv.total.toFixed(2)}`,
-              balanceFormatted: `${currencySymbol}${balDue.toFixed(2)}`,
-              isNormalInvoice: previewInv.status === 'normal',
-              shareUrl,
-            }}
-          />
-        );
-      })()}
+      {renderFullScreenPdfModal()}
     </div>
   );
 }

@@ -15,7 +15,9 @@ import {
   pullServerSync,
   pushServerSync,
   isCustomerAccessExpired,
-  recordTenantLastLogin
+  recordTenantLastLogin,
+  isSuperAdminEmail,
+  adminUpdateTenant
 } from '../db';
 import { UserTenant, Language, Currency, Customer, CustomInvite } from '../types';
 import { translations } from '../translations';
@@ -23,6 +25,8 @@ import { loginWithGooglePopup } from '../utils/firebaseAuth';
 import { getTenantAccessTimeSummary } from '../utils/accessTime';
 import { Briefcase, Key, Mail, Building, Globe, Landmark, Languages, Phone, ArrowRight, UserCheck, ShieldAlert, ShieldCheck, Send, Lock, Eye, EyeOff, User, MapPin, Sparkles, Clock, CheckCircle2, Zap, LogIn } from 'lucide-react';
 import { motion } from 'motion/react';
+import { PWAInstallButton } from './PWAInstallButton';
+import { OfflineIndicator } from './OfflineIndicator';
 
 interface AuthScreenProps {
   onAuthSuccess: (user: UserTenant) => void;
@@ -682,7 +686,7 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
     }
 
     try {
-      addCustomer(selectedTenantId, {
+      const createdCustomer = addCustomer(selectedTenantId, {
         name: regName.trim(),
         email: regEmail.trim().toLowerCase(),
         phone: regPhone.trim(),
@@ -690,6 +694,15 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
         isBlocked: false,
         isApproved: false, // Customer registrations strictly require merchant / admin approval
       });
+
+      const storeName = getTenants().find(t => t.id === selectedTenantId)?.companyName || selectedTenantId;
+      logAccess(
+        'customer',
+        createdCustomer.id,
+        createdCustomer.name,
+        createdCustomer.email || 'None',
+        `Customer portal registration intercepted (awaiting approval) for store: ${storeName}`
+      );
 
       await pushServerSync().catch(() => {});
 
@@ -968,27 +981,31 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
           </div>
         </div>
         
-        {/* Localized Lang Selectors */}
-        <div className="glass p-1 rounded-full border-white/10 flex items-center gap-1 shadow-md overflow-x-auto max-w-full">
-          <Languages className="w-4 h-4 text-indigo-300 mx-2 animate-pulse shrink-0" />
-          {LANGUAGE_OPTIONS.map((opt) => (
-            <button
-              key={opt.code}
-              type="button"
-              onClick={() => handleLanguageSelect(opt.code)}
-              className={`px-3 py-1 rounded-full text-xs font-semibold tracking-wide transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                lang === opt.code 
-                  ? 'accent-gradient text-white shadow-md font-bold' 
-                  : 'text-slate-300 hover:text-white hover:bg-white/5'
-              }`}
-              title={`${opt.name} (${opt.nativeName})`}
-            >
-              <span>{opt.flag}</span>
-              <span>{opt.nativeName}</span>
-            </button>
-          ))}
+        {/* Localized Lang Selectors & Install App */}
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
+          <PWAInstallButton language={lang} compact />
+          <div className="glass p-1 rounded-full border-white/10 flex items-center gap-1 shadow-md overflow-x-auto max-w-full">
+            <Languages className="w-4 h-4 text-indigo-300 mx-2 animate-pulse shrink-0" />
+            {LANGUAGE_OPTIONS.map((opt) => (
+              <button
+                key={opt.code}
+                type="button"
+                onClick={() => handleLanguageSelect(opt.code)}
+                className={`px-3 py-1 rounded-full text-xs font-semibold tracking-wide transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                  lang === opt.code 
+                    ? 'accent-gradient text-white shadow-md font-bold' 
+                    : 'text-slate-300 hover:text-white hover:bg-white/5'
+                }`}
+                title={`${opt.name} (${opt.nativeName})`}
+              >
+                <span>{opt.flag}</span>
+                <span>{opt.nativeName}</span>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
+      <OfflineIndicator language={lang} />
 
       {/* Main Container */}
       <div className="flex-1 flex flex-col items-center justify-center max-w-md w-full mx-auto my-auto">
@@ -1186,6 +1203,10 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
               const found = resolveTenantByCode(input, getTenants());
 
               if (found) {
+                if (isSuperAdminEmail(found.email)) {
+                  setError('🔒 Super Admin account requires email & password or Google Sign-In.');
+                  return;
+                }
                 if (found.isApproved === false) {
                   setError('This workspace is pending Super Admin APPROVAL before it can be accessed.');
                   return;
@@ -1919,9 +1940,20 @@ export default function AuthScreen({ onAuthSuccess, onCustomerAuthSuccess, initi
                         }, 600);
                       } else {
                         const existing = getTenants().find(t => t.email.toLowerCase() === mail.toLowerCase());
-                        if (existing && existing.isActive !== false) {
-                          setActiveUser(existing);
-                          onAuthSuccess(existing);
+                        if (existing && !isSuperAdminEmail(existing.email)) {
+                          const activatedExisting: UserTenant = {
+                            ...existing,
+                            isApproved: true,
+                            isActive: true,
+                            subscriptionStatus: 'active',
+                            subscriptionExpiry: activeInvite.expiresAt ?? existing.subscriptionExpiry,
+                            allowedHoursStart: activeInvite.allowedHoursStart ?? existing.allowedHoursStart,
+                            allowedHoursEnd: activeInvite.allowedHoursEnd ?? existing.allowedHoursEnd,
+                          };
+                          adminUpdateTenant(activatedExisting);
+                          claimCustomInvite(activeInvite.id, activatedExisting.id);
+                          setActiveUser(activatedExisting);
+                          onAuthSuccess(activatedExisting);
                         } else {
                           setError(regResult.error || 'Please complete the form below to enter.');
                         }

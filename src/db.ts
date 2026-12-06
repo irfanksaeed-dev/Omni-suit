@@ -1,4 +1,4 @@
-import { UserTenant, Customer, Product, Invoice, Sale, Expense, DashboardStats, AccessLog, ChatMessage, ActiveSession, PurchaseRecord, CustomerPayment, CustomerReturn, CustomInvite } from './types';
+import { UserTenant, Customer, Product, Invoice, Sale, Expense, DashboardStats, AccessLog, ChatMessage, ActiveSession, PurchaseRecord, CustomerPayment, CustomerReturn, CustomInvite, PaymentInstallment } from './types';
 
 // Multi-tenant Local Database Engine
 const KEYS = {
@@ -54,11 +54,29 @@ function safeRemoveItem(key: string): void {
   }
 }
 
+export const SUPER_ADMIN_EMAIL = 'irfanksaeed@gmail.com';
+
+export function isSuperAdminEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+}
+
 // Seed initial Demo Tenant if nothing exists
 export function initializeDatabase() {
   let tenants = getTenants();
-  
-  // Ensure tenant-demo ALWAYS exists as the principal sandbox tenant
+  let tenantsModified = false;
+
+  // Enforce strict Super Admin role isolation (only irfanksaeed@gmail.com may hold role === 'admin')
+  tenants = tenants.map(t => {
+    if (!t) return t;
+    const desiredRole: 'admin' | 'user' = isSuperAdminEmail(t.email) ? 'admin' : 'user';
+    if (t.role !== desiredRole) {
+      tenantsModified = true;
+      return stampUpdated({ ...t, role: desiredRole }, t);
+    }
+    return t;
+  });
+
+  // Ensure tenant-demo ALWAYS exists as a standard sandbox tenant (never admin)
   const hasDemo = tenants.some(t => t && (t.id === 'tenant-demo' || (t.email || '').toLowerCase() === 'demo@business.com'));
   if (!hasDemo) {
     const demoTenant: UserTenant = {
@@ -74,7 +92,7 @@ export function initializeDatabase() {
       address: '742 Evergreen Terrace, Sector 4, Silicon Valley, CA',
       invoicePrefix: 'INV-',
       invoiceNotes: 'Thank you for your business. Payment is due within 15 days via wire transfer to Bank Account IBAN US993881023.',
-      role: 'admin',
+      role: 'user',
       isActive: true,
       isApproved: true,
       subscriptionStatus: 'active',
@@ -82,7 +100,7 @@ export function initializeDatabase() {
       createdAt: '2026-01-01'
     };
     tenants.unshift(demoTenant);
-    safeSetItem(KEYS.TENANTS, JSON.stringify(tenants));
+    tenantsModified = true;
   }
 
   // Ensure Apex Enterprise Solutions has active sample demo records seeded (unless explicitly reset by user)
@@ -97,7 +115,7 @@ export function initializeDatabase() {
   }
 
   // Ensure high-critical super admin irfanksaeed@gmail.com has a master admin account
-  const irfanEmail = 'irfanksaeed@gmail.com';
+  const irfanEmail = SUPER_ADMIN_EMAIL;
   const hasIrfan = tenants.some(t => t && (t.email || '').toLowerCase() === irfanEmail);
   if (!hasIrfan) {
     const irfanTenant: UserTenant = {
@@ -121,6 +139,10 @@ export function initializeDatabase() {
       createdAt: '2026-05-26'
     };
     tenants.push(irfanTenant);
+    tenantsModified = true;
+  }
+
+  if (tenantsModified) {
     safeSetItem(KEYS.TENANTS, JSON.stringify(tenants));
   }
 
@@ -285,23 +307,20 @@ function buildSyncPayload(): { dbData: Record<string, any>; headers: Record<stri
   };
   try {
     const activeUser = getActiveUser();
-    const isAdminUser =
-      !!activeUser &&
-      (activeUser.role === 'admin' ||
-        (activeUser.email || '').toLowerCase() === 'irfanksaeed@gmail.com' ||
-        (activeUser.email || '').toLowerCase() === 'admin@business.com');
+    const isAdminUser = !!activeUser && isSuperAdminEmail(activeUser.email);
     let isImpersonatingAdmin = false;
     if (!isAdminUser) {
       const origRaw = safeGetItem('biz_suite_original_admin');
       if (origRaw) {
         const orig = JSON.parse(origRaw);
-        if (orig && (orig.role === 'admin' || (orig.email || '').toLowerCase() === 'irfanksaeed@gmail.com')) {
+        if (orig && isSuperAdminEmail(orig.email)) {
           isImpersonatingAdmin = true;
         }
       }
     }
     if (isAdminUser || isImpersonatingAdmin) {
       headers['x-caller-role'] = 'admin';
+      headers['x-caller-email'] = SUPER_ADMIN_EMAIL;
     }
   } catch {}
 
@@ -515,7 +534,12 @@ export function mergeCloudStateIntoLocal(cloudDb: Record<string, any>): boolean 
     });
 
     let merged = Array.from(map.values());
-    if (key === 'biz_suite_access_logs') {
+    if (key === 'biz_suite_tenants') {
+      merged = merged.map((t: any) => ({
+        ...t,
+        role: isSuperAdminEmail(t?.email) ? 'admin' : 'user',
+      }));
+    } else if (key === 'biz_suite_access_logs') {
       merged.sort((a, b) => (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0));
       merged = merged.slice(0, 200);
     }
@@ -794,9 +818,7 @@ export function registerTenant(tenant: UserTenant, bypassApproval: boolean = fal
     return { success: false, requiresApproval: false, error: 'Email already registered' };
   }
   
-  const isSpecialAdmin = tenant.email.toLowerCase() === 'admin@business.com' || 
-                         tenant.email.toLowerCase() === 'irfanksaeed@gmail.com' ||
-                         tenant.email.toLowerCase() === 'demo@business.com';
+  const isSpecialAdmin = isSuperAdminEmail(tenant.email);
                          
   // Strict Security Policy: All new registrations MUST be approved by Super Admin unless registered via a pre-approved custom invite token
   const requiresApproval = !bypassApproval && !isSpecialAdmin;
@@ -804,7 +826,7 @@ export function registerTenant(tenant: UserTenant, bypassApproval: boolean = fal
   const nowIso = new Date().toISOString();
   const preparedTenant: UserTenant = stampUpdated({
     ...tenant,
-    role: isSpecialAdmin ? 'admin' : (tenant.role || 'user'),
+    role: isSpecialAdmin ? 'admin' : 'user',
     isActive: tenant.isActive !== false,
     isApproved: bypassApproval ? true : (isSpecialAdmin ? true : false),
     subscriptionStatus: tenant.subscriptionStatus || 'active',
@@ -836,10 +858,12 @@ export function adminUpdateTenant(updated: UserTenant): boolean {
   const idx = tenants.findIndex(t => t.id === updated.id);
   if (idx !== -1) {
     const prev = tenants[idx];
+    const enforcedRole: 'admin' | 'user' = isSuperAdminEmail(normalizedEmail) ? 'admin' : 'user';
     const stamped = stampUpdated({
       ...updated,
       email: normalizedEmail,
       companyName: normalizedCompany,
+      role: enforcedRole,
     }, prev);
     tenants[idx] = stamped;
     setStorageArray(KEYS.TENANTS, tenants);
@@ -907,6 +931,7 @@ export function adminCreateTenant(tenant: UserTenant): boolean {
     ...tenant,
     email: normalizedEmail,
     companyName: normalizedCompany,
+    role: isSuperAdminEmail(normalizedEmail) ? 'admin' : 'user',
     isApproved: tenant.isApproved !== false,
     isActive: tenant.isActive !== false,
   };
@@ -1020,14 +1045,16 @@ export function adminToggleTenantRole(tenantId: string): boolean {
   const idx = tenants.findIndex(t => t.id === tenantId);
   if (idx !== -1) {
     const current = tenants[idx];
-    const nextRole: 'admin' | 'user' = current.role === 'admin' ? 'user' : 'admin';
+    // Control Panel / Admin role is strictly reserved for Super Admin email only
+    if (!isSuperAdminEmail(current.email)) {
+      return false;
+    }
     const updated = stampUpdated({
       ...current,
-      role: nextRole
+      role: 'admin' as const
     }, current);
     tenants[idx] = updated;
     setStorageArray(KEYS.TENANTS, tenants);
-    logAccess('merchant', updated.id, updated.companyName, updated.email, `Super Admin changed tenant role to ${nextRole.toUpperCase()}`);
     pushServerSync().catch(() => {});
     return true;
   }
@@ -1141,7 +1168,7 @@ export function provisionGuestPassTenant(passCode?: string): UserTenant {
   }
 
   const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // 24-hour expiration
-  const newGuest: UserTenant = {
+  const newGuest: UserTenant = stampUpdated({
     id: guestPassId,
     email: `guest-${Math.random().toString(36).substring(2, 7)}@omnisuite.app`,
     passwordSha: 'guest123',
@@ -1159,14 +1186,14 @@ export function provisionGuestPassTenant(passCode?: string): UserTenant {
     subscriptionStatus: 'active',
     subscriptionExpiry: expiresAt,
     createdAt: new Date().toISOString()
-  };
+  });
 
   tenants.push(newGuest);
   setStorageArray(KEYS.TENANTS, tenants);
   
   // Seed sample products, sales, customers, and invoices for the guest visitor
   seedDemoDataForTenant(guestPassId);
-  triggerServerSync();
+  pushServerSync().catch(() => {});
   return newGuest;
 }
 
@@ -1241,7 +1268,7 @@ export function grantGuestPermanentAccess(tenantId: string, customData?: Partial
     isActive: true,
     subscriptionStatus: 'active',
     subscriptionExpiry: '2027-12-31',
-    role: current.role || 'user'
+    role: isSuperAdminEmail(current.email) ? 'admin' : 'user'
   }, current);
 
   tenants[idx] = updated;
@@ -1575,7 +1602,7 @@ export function adminExtendTenantSubscription(
 }
 
 export function isTenantAccessExpired(tenant: UserTenant): boolean {
-  if (tenant.role === 'admin') return false; // Super Admins never expire
+  if (isSuperAdminEmail(tenant.email)) return false; // Only Super Admin never expires
   
   // 1. Guest pass expiration
   if (tenant.isGuestPass && tenant.guestExpiresAt) {
@@ -2121,7 +2148,9 @@ export function getDashboardStats(tenantId: string): DashboardStats {
     }
   });
 
-  const customerPaymentsSum = customerPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+  const customerPaymentsSum = customerPayments
+    .filter(p => !p.invoiceId)
+    .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
   const rawReceivables = dueFromInvoices + dueFromStandaloneSales;
   const pendingReceivables = Math.max(0, rawReceivables - customerPaymentsSum);
   const collectedSales = collectedFromInvoices + collectedFromStandaloneSales + customerPaymentsSum;
@@ -2142,6 +2171,10 @@ export function getDashboardStats(tenantId: string): DashboardStats {
 
 // Clear Session / Seeding Code
 function seedDemoDataForTenant(tenantId: string) {
+  const idSuffix = tenantId === 'tenant-demo'
+    ? ''
+    : `-${tenantId.replace(/[^a-z0-9]/gi, '').slice(-6) || Math.random().toString(36).substring(2, 6)}`;
+
   // Pre-configured Customers
   const customerList = [
     { name: 'Al-Khaleej Trading Corp', email: 'billing@alkhaleej.ae', phone: '+971 4 394 1029', address: 'Sheikh Zayed Road, Floor 14, Al Safa Tower, Dubai' },
@@ -2151,7 +2184,7 @@ function seedDemoDataForTenant(tenantId: string) {
   
   const savedCustomers: Customer[] = [];
   customerList.forEach((c, index) => {
-    const nextId = `CUS-${String(index + 1).padStart(4, '0')}`;
+    const nextId = `CUS-${String(index + 1).padStart(4, '0')}${idSuffix}`;
     const newItem: Customer = {
       id: nextId,
       tenantId,
@@ -2176,7 +2209,7 @@ function seedDemoDataForTenant(tenantId: string) {
 
   const savedProducts: Product[] = [];
   productList.forEach((p, index) => {
-    const nextId = `PRD-${String(index + 1).padStart(4, '0')}`;
+    const nextId = `PRD-${String(index + 1).padStart(4, '0')}${idSuffix}`;
     const newItem: Product = {
       id: nextId,
       tenantId,
@@ -2246,7 +2279,7 @@ function seedDemoDataForTenant(tenantId: string) {
   // Let's also create 2 Sample Invoices (1 Paid, 1 Unpaid)
   const invoicesList = [
     {
-      id: 'INV-2026-0001',
+      id: `INV-2026-0001${idSuffix}`,
       invoiceNumber: 'INV-2026-0001',
       customerId: savedCustomers[0].id,
       customerName: savedCustomers[0].name,
@@ -2264,7 +2297,7 @@ function seedDemoDataForTenant(tenantId: string) {
       status: 'paid' as const
     },
     {
-      id: 'INV-2026-0002',
+      id: `INV-2026-0002${idSuffix}`,
       invoiceNumber: 'INV-2026-0002',
       customerId: savedCustomers[1].id,
       customerName: savedCustomers[1].name,
@@ -2513,21 +2546,38 @@ export function editPurchase(tenantId: string, item: PurchaseRecord): void {
   const idx = list.findIndex(r => r.tenantId === tenantId && r.id === item.id);
   if (idx !== -1) {
     const prev = list[idx];
-    list[idx] = stampUpdated(item);
+    list[idx] = stampUpdated(item, prev);
     setStorageArray(KEYS.PURCHASES, list);
 
     // Recalculate stock adjustments
-    if (item.sku) {
+    if (prev.sku && prev.sku !== item.sku) {
+      const products = getProducts(tenantId);
+      const prevIdx = products.findIndex(p => p.sku === prev.sku);
+      if (prevIdx !== -1) {
+        products[prevIdx].stock = Math.max(0, products[prevIdx].stock - prev.quantity);
+        editProduct(tenantId, products[prevIdx]);
+      }
+      if (item.sku) {
+        const nextProducts = getProducts(tenantId);
+        const nextIdx = nextProducts.findIndex(p => p.sku === item.sku);
+        if (nextIdx !== -1) {
+          nextProducts[nextIdx].stock += Math.max(0, item.quantity);
+          editProduct(tenantId, nextProducts[nextIdx]);
+        }
+      }
+    } else if (item.sku) {
       const products = getProducts(tenantId);
       const matchedIdx = products.findIndex(p => p.sku === item.sku);
       if (matchedIdx !== -1) {
         const difference = item.quantity - prev.quantity;
-        products[matchedIdx].stock = Math.max(0, products[matchedIdx].stock + difference);
-        editProduct(tenantId, products[matchedIdx]);
+        if (difference !== 0) {
+          products[matchedIdx].stock = Math.max(0, products[matchedIdx].stock + difference);
+          editProduct(tenantId, products[matchedIdx]);
+        }
       }
     }
 
-    logTenantAction(tenantId, `Updated purchase record "${item.itemName}" (Qty: ${item.quantity}, Cost: ${item.totalCost})`);
+    logTenantAction(tenantId, `Updated purchase record "${item.itemName}" (Qty: ${item.quantity}, Cost: ${item.totalCost}, Status: ${item.paymentStatus})`);
   }
 }
 
@@ -2684,6 +2734,251 @@ export function deleteCustomerPayment(tenantId: string, id: string): void {
     const custNameDel = getCustomers(tenantId).find(c => c.id === payment.customerId)?.name || payment.customerId;
     logTenantAction(tenantId, `Deleted customer payment record (${payment.amount}) for ${custNameDel}`);
   }
+}
+
+// ==========================================
+// INCREMENTAL PARTIAL PAYMENT & RECEIVABLE SETTLEMENT HELPERS
+// ==========================================
+export function recordInvoicePartialPayment(
+  tenantId: string,
+  invoiceId: string,
+  addAmount: number,
+  method: 'cash' | 'card' | 'bank' | 'other',
+  date?: string,
+  note?: string
+): Invoice | null {
+  const invoices = getInvoices(tenantId);
+  const inv = invoices.find(i => i.id === invoiceId);
+  if (!inv || inv.status === 'normal') return null;
+
+  const total = Math.max(0, Number(inv.total) || 0);
+  const prevPaid =
+    inv.status === 'paid'
+      ? total
+      : Math.min(total, Math.max(0, Number(inv.amountPaid) || 0));
+  const remaining = Math.max(0, total - prevPaid);
+  const cleanAdd = Math.max(0, Number(addAmount) || 0);
+  const applied = Math.min(remaining, cleanAdd);
+  if (applied <= 0) return inv;
+
+  const nextPaid = Math.min(total, Math.round((prevPaid + applied) * 100) / 100);
+  const nextDue = Math.max(0, Math.round((total - nextPaid) * 100) / 100);
+  const nextStatus: Invoice['status'] =
+    nextDue <= 0.005 ? 'paid' : inv.status === 'overdue' ? 'overdue' : 'unpaid';
+  const payDate = date || new Date().toISOString().split('T')[0];
+
+  const existingHistory: PaymentInstallment[] = Array.isArray(inv.paymentHistory) ? [...inv.paymentHistory] : [];
+  if (existingHistory.length === 0 && prevPaid > 0) {
+    existingHistory.push({
+      id: 'inst-init-' + Math.random().toString(36).substring(2, 7),
+      amount: prevPaid,
+      date: (inv.date || payDate).split(' ')[0],
+      method: inv.paymentMethod && inv.paymentMethod !== 'credit' ? inv.paymentMethod : 'cash',
+      note: 'Initial paid amount',
+      createdAt: inv.createdAt || new Date().toISOString(),
+    });
+  }
+
+  existingHistory.push({
+    id: 'inst-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+    amount: applied,
+    date: payDate,
+    method,
+    note: note?.trim() || undefined,
+    createdAt: new Date().toISOString(),
+  });
+
+  const updated: Invoice = {
+    ...inv,
+    amountPaid: nextPaid,
+    balanceDue: nextDue <= 0.005 ? 0 : nextDue,
+    status: nextStatus,
+    paymentMethod: method,
+    paymentHistory: existingHistory,
+  };
+
+  editInvoice(tenantId, updated);
+  logTenantAction(
+    tenantId,
+    `Recorded partial receivable payment of ${applied.toFixed(2)} (${method.toUpperCase()}) on Invoice #${inv.invoiceNumber}. New balance due: ${(updated.balanceDue || 0).toFixed(2)}`
+  );
+  return updated;
+}
+
+export function recordCustomerDuesFifoPayment(
+  tenantId: string,
+  customerId: string,
+  totalAmount: number,
+  method: 'cash' | 'card' | 'bank' | 'other',
+  date?: string,
+  note?: string
+): { appliedToInvoices: { invoiceNumber: string; applied: number }[]; surplusRecorded: number; totalApplied: number } {
+  let remainingToAllocate = Math.max(0, Number(totalAmount) || 0);
+  const payDate = date || new Date().toISOString().split('T')[0];
+  const appliedToInvoices: { invoiceNumber: string; applied: number }[] = [];
+
+  if (remainingToAllocate <= 0) {
+    return { appliedToInvoices, surplusRecorded: 0, totalApplied: 0 };
+  }
+
+  const custUnpaidInvoices = getInvoices(tenantId)
+    .filter(inv => {
+      if (inv.customerId !== customerId || inv.status === 'normal' || inv.status === 'paid') return false;
+      const paid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+      const due = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, (Number(inv.total) || 0) - paid);
+      return due > 0.005;
+    })
+    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+  let totalApplied = 0;
+  for (const inv of custUnpaidInvoices) {
+    if (remainingToAllocate <= 0.005) break;
+    const paid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : 0;
+    const due = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : Math.max(0, (Number(inv.total) || 0) - paid);
+    const applyHere = Math.min(due, remainingToAllocate);
+    if (applyHere > 0) {
+      recordInvoicePartialPayment(tenantId, inv.id, applyHere, method, payDate, note);
+      appliedToInvoices.push({ invoiceNumber: inv.invoiceNumber, applied: applyHere });
+      remainingToAllocate = Math.max(0, Math.round((remainingToAllocate - applyHere) * 100) / 100);
+      totalApplied += applyHere;
+    }
+  }
+
+  let surplusRecorded = 0;
+  if (remainingToAllocate > 0.005) {
+    addCustomerPayment(tenantId, {
+      customerId,
+      amount: remainingToAllocate,
+      date: payDate,
+      paymentMethod: method,
+      referenceNote: note?.trim() || (appliedToInvoices.length > 0 ? 'Surplus advance payment after settling invoices' : undefined),
+    });
+    surplusRecorded = remainingToAllocate;
+    totalApplied += surplusRecorded;
+  }
+
+  return { appliedToInvoices, surplusRecorded, totalApplied };
+}
+
+export function recordPurchasePartialPayment(
+  tenantId: string,
+  purchaseId: string,
+  addAmount: number,
+  method: 'cash' | 'card' | 'bank' | 'other',
+  date?: string,
+  note?: string
+): PurchaseRecord | null {
+  const purchases = getPurchases(tenantId);
+  const pur = purchases.find(p => p.id === purchaseId);
+  if (!pur) return null;
+
+  const totalCost = Math.max(0, Number(pur.totalCost) || pur.quantity * pur.unitCost);
+  const prevPaid =
+    pur.paymentStatus === 'paid'
+      ? totalCost
+      : Math.min(totalCost, Math.max(0, Number(pur.amountPaid) || 0));
+  const remaining = Math.max(0, totalCost - prevPaid);
+  const applied = Math.min(remaining, Math.max(0, Number(addAmount) || 0));
+  if (applied <= 0) return pur;
+
+  const nextPaid = Math.min(totalCost, Math.round((prevPaid + applied) * 100) / 100);
+  const nextDue = Math.max(0, Math.round((totalCost - nextPaid) * 100) / 100);
+  const nextStatus: PurchaseRecord['paymentStatus'] = nextDue <= 0.005 ? 'paid' : 'partial';
+  const payDate = date || new Date().toISOString().split('T')[0];
+
+  const existingHistory: PaymentInstallment[] = Array.isArray(pur.paymentHistory) ? [...pur.paymentHistory] : [];
+  if (existingHistory.length === 0 && prevPaid > 0) {
+    existingHistory.push({
+      id: 'pur-init-' + Math.random().toString(36).substring(2, 7),
+      amount: prevPaid,
+      date: pur.date || payDate,
+      method: pur.paymentMethod || 'cash',
+      note: 'Initial paid amount',
+      createdAt: pur.createdAt || new Date().toISOString(),
+    });
+  }
+
+  existingHistory.push({
+    id: 'pur-inst-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+    amount: applied,
+    date: payDate,
+    method,
+    note: note?.trim() || undefined,
+    createdAt: new Date().toISOString(),
+  });
+
+  const updated: PurchaseRecord = {
+    ...pur,
+    amountPaid: nextPaid,
+    balanceDue: nextDue <= 0.005 ? 0 : nextDue,
+    paymentStatus: nextStatus,
+    paymentMethod: method,
+    paymentHistory: existingHistory,
+  };
+
+  editPurchase(tenantId, updated);
+  return updated;
+}
+
+export function recordExpensePartialPayment(
+  tenantId: string,
+  expenseId: string,
+  addAmount: number,
+  method: 'cash' | 'card' | 'bank' | 'other',
+  date?: string,
+  note?: string
+): Expense | null {
+  const expenses = getExpenses(tenantId);
+  const exp = expenses.find(e => e.id === expenseId);
+  if (!exp) return null;
+
+  const totalAmount = Math.max(0, Number(exp.amount) || 0);
+  const curStatus = exp.paymentStatus || 'paid';
+  const prevPaid =
+    curStatus === 'paid'
+      ? totalAmount
+      : Math.min(totalAmount, Math.max(0, Number(exp.amountPaid) || 0));
+  const remaining = Math.max(0, totalAmount - prevPaid);
+  const applied = Math.min(remaining, Math.max(0, Number(addAmount) || 0));
+  if (applied <= 0) return exp;
+
+  const nextPaid = Math.min(totalAmount, Math.round((prevPaid + applied) * 100) / 100);
+  const nextDue = Math.max(0, Math.round((totalAmount - nextPaid) * 100) / 100);
+  const nextStatus: NonNullable<Expense['paymentStatus']> = nextDue <= 0.005 ? 'paid' : 'partial';
+  const payDate = date || new Date().toISOString().split('T')[0];
+
+  const existingHistory: PaymentInstallment[] = Array.isArray(exp.paymentHistory) ? [...exp.paymentHistory] : [];
+  if (existingHistory.length === 0 && prevPaid > 0) {
+    existingHistory.push({
+      id: 'exp-init-' + Math.random().toString(36).substring(2, 7),
+      amount: prevPaid,
+      date: exp.date || payDate,
+      method: exp.paymentMethod || 'cash',
+      note: 'Initial paid amount',
+      createdAt: exp.createdAt || new Date().toISOString(),
+    });
+  }
+
+  existingHistory.push({
+    id: 'exp-inst-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+    amount: applied,
+    date: payDate,
+    method,
+    note: note?.trim() || undefined,
+    createdAt: new Date().toISOString(),
+  });
+
+  const updated: Expense = {
+    ...exp,
+    amountPaid: nextPaid,
+    balanceDue: nextDue <= 0.005 ? 0 : nextDue,
+    paymentStatus: nextStatus,
+    paymentMethod: method,
+    paymentHistory: existingHistory,
+  };
+
+  editExpense(tenantId, updated);
+  return updated;
 }
 
 // ==========================================

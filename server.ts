@@ -132,6 +132,16 @@ function isPreResetStaleItem(key: string, item: any, tenantResetMap: Record<stri
   return !createdMs || createdMs <= resetAt;
 }
 
+const SUPER_ADMIN_EMAIL = "irfanksaeed@gmail.com";
+
+function enforceTenantRolePolicy(item: any): any {
+  if (!item || typeof item !== "object") return item;
+  const emailLower = String(item.email || "").trim().toLowerCase();
+  const desiredRole = emailLower === SUPER_ADMIN_EMAIL ? "admin" : "user";
+  if (item.role === desiredRole) return item;
+  return { ...item, role: desiredRole };
+}
+
 function mergeArrayRecords(
   key: string,
   existingArray: any[],
@@ -182,6 +192,9 @@ function mergeArrayRecords(
   });
 
   let mergedArray = Array.from(mergedMap.values());
+  if (key === "biz_suite_tenants") {
+    mergedArray = mergedArray.map(enforceTenantRolePolicy);
+  }
   if (key === "biz_suite_access_logs") {
     mergedArray.sort((a, b) => (Date.parse(b.timestamp || "") || 0) - (Date.parse(a.timestamp || "") || 0));
     mergedArray = mergedArray.slice(0, 200);
@@ -853,6 +866,14 @@ async function startServer() {
     } catch {}
   }
 
+  if (Array.isArray(databaseState["biz_suite_tenants"])) {
+    const sanitizedTenants = databaseState["biz_suite_tenants"].map(enforceTenantRolePolicy);
+    if (JSON.stringify(sanitizedTenants) !== JSON.stringify(databaseState["biz_suite_tenants"])) {
+      databaseState["biz_suite_tenants"] = sanitizedTenants;
+      persistDatabaseToDisk();
+    }
+  }
+
   // Asynchronously sync state from Firebase Firestore in background without overwriting newer local disk records
   const loadFirestoreAsync = async () => {
     if (isFirestoreDisabled) return;
@@ -1022,7 +1043,8 @@ async function startServer() {
   app.post("/api/db", async (req, res) => {
     try {
       const incomingState = req.body || {};
-      const isCallerAdmin = req.headers["x-caller-role"] === "admin";
+      const callerEmail = String(req.headers["x-caller-email"] || "").trim().toLowerCase();
+      const isCallerAdmin = req.headers["x-caller-role"] === "admin" && callerEmail === SUPER_ADMIN_EMAIL;
       
       const keysToMerge = [
         "biz_suite_tenants",
@@ -1648,16 +1670,52 @@ Special Feature: WhatsApp Action Integrations
   // Vite middleware for assets serving in development and production routing
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
+      plugins: [
+        {
+          name: "disable-vite-client-ws-when-no-hmr",
+          enforce: "post",
+          transform(code, id) {
+            if (id.includes("vite/dist/client/client.mjs")) {
+              return code
+                .replace(
+                  "transport.connect(createHMRHandler(handleMessage));",
+                  "/* HMR WebSocket disabled */"
+                )
+                .replace(
+                  'throw new Error("send was called before connect");',
+                  "return;"
+                )
+                .replace(
+                  'throw new Error("invoke was called before connect");',
+                  "return;"
+                );
+            }
+            return null;
+          },
+        },
+      ],
       server: { 
         middlewareMode: true,
-        hmr: false
+        hmr: false,
+        ws: false,
       },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          if (
+            filePath.endsWith("sw.js") ||
+            filePath.endsWith("manifest.webmanifest")
+          ) {
+            res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          }
+        },
+      })
+    );
     app.get("*", (req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });

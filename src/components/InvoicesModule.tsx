@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { UserTenant, Invoice, Customer, Product, InvoiceItem } from '../types';
+import { UserTenant, Invoice, Customer, Product, InvoiceItem, Language } from '../types';
 import { translations, currencySymbols } from '../translations';
-import { getInvoices, getCustomers, getProducts, addInvoice, editInvoice, deleteInvoice, getNextInvoiceId, getSales } from '../db';
-import { Plus, Trash2, Calendar, FileText, Printer, CheckCircle, Clock, Filter, AlertCircle, ShoppingCart, Download, Mail, MessageSquare, X, Edit, Eye, Send, Loader2, Check } from 'lucide-react';
+import { getInvoices, getCustomers, getProducts, addInvoice, editInvoice, deleteInvoice, getNextInvoiceId, getSales, getCustomerPayments, isLegacySeedInvoice, recordInvoicePartialPayment, pushServerSync } from '../db';
+import { Plus, Trash2, Calendar, FileText, Printer, CheckCircle, Clock, Filter, AlertCircle, ShoppingCart, Download, Mail, MessageSquare, X, Edit, Eye, Send, Loader2, Check, Wallet } from 'lucide-react';
 import { motion } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
 import FullScreenPdfPreview from './FullScreenPdfPreview';
-import { buildInvoicePdfDoc, createPdfPreviewPayload, PdfPreviewPayload, saveOrPreviewPdf, uploadTempPdf, warmLogoCache } from '../utils/pdfExport';
+import { buildInvoicePdfDoc, buildSalesPaymentsStatementPdfDoc, createPdfPreviewPayload, PdfPreviewPayload, saveOrPreviewPdf, uploadTempPdf, warmLogoCache } from '../utils/pdfExport';
+import { getPdfLabels } from '../utils/pdfI18n';
 import { cleanPhoneForWhatsApp, getDefaultPhoneCode } from '../utils/phone';
 import { getBaseAppUrl, copyTextToClipboard, openExternalLink } from '../utils/links';
 
@@ -272,7 +273,16 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
   const [viewMode, setViewMode] = useState<'sheet' | 'pdf'>('sheet');
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
   const [fullScreenPdfState, setFullScreenPdfState] = useState<{
-    invoice: Invoice;
+    invoice?: Invoice;
+    pdfLanguage: Language;
+    filterLabel?: string;
+    statementSummary?: {
+      title: string;
+      subtitle: string;
+      totalBilled: number;
+      totalCollected: number;
+      totalDue: number;
+    };
     payload: PdfPreviewPayload;
   } | null>(null);
 
@@ -315,6 +325,63 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
     isPreparingPdf: boolean;
     errorMsg?: string;
   } | null>(null);
+  const [partialPayState, setPartialPayState] = useState<{
+    invoice: Invoice;
+    amountInput: string;
+    method: 'cash' | 'bank' | 'card' | 'other';
+    date: string;
+    note: string;
+    error?: string;
+  } | null>(null);
+
+  const openPartialPayModal = (inv: Invoice) => {
+    const preferredMethod =
+      inv.paymentMethod === 'cash' || inv.paymentMethod === 'bank' || inv.paymentMethod === 'card' || inv.paymentMethod === 'other'
+        ? inv.paymentMethod
+        : 'cash';
+    setPartialPayState({
+      invoice: inv,
+      amountInput: '',
+      method: preferredMethod,
+      date: new Date().toISOString().split('T')[0],
+      note: '',
+    });
+  };
+
+  const handleConfirmPartialPay = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!partialPayState) return;
+    const inv = partialPayState.invoice;
+    const total = Math.max(0, Number(inv.total) || 0);
+    const prevPaid = inv.status === 'paid' ? total : Math.min(total, Math.max(0, Number(inv.amountPaid) || 0));
+    const remaining = Math.max(0, Math.round((total - prevPaid) * 100) / 100);
+    const amt = parseFloat(partialPayState.amountInput);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setPartialPayState(prev => prev ? { ...prev, error: user.language === 'ur' ? 'براہ کرم 0 سے زیادہ درست رقم درج کریں۔' : 'Please enter a valid payment amount greater than 0.' } : null);
+      return;
+    }
+    if (amt > remaining + 0.01) {
+      setPartialPayState(prev => prev ? { ...prev, error: user.language === 'ur' ? `رقم بقایا واجبات (${formatMoney(remaining)}) سے زیادہ نہیں ہو سکتی۔` : `Amount cannot exceed remaining balance due (${formatMoney(remaining)}).` } : null);
+      return;
+    }
+
+    const updated = recordInvoicePartialPayment(
+      user.id,
+      inv.id,
+      amt,
+      partialPayState.method,
+      partialPayState.date,
+      partialPayState.note
+    );
+    if (updated) {
+      pushServerSync().catch(() => {});
+      if (activeInvoice && activeInvoice.id === updated.id) {
+        setActiveInvoice(updated);
+      }
+      handleRefresh();
+    }
+    setPartialPayState(null);
+  };
 
   // Sizing & Language settings for active printing/display
   const [printSize, setPrintSize] = useState<'a4' | '80mm' | '58mm'>('a4');
@@ -376,7 +443,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
   const [validationError, setValidationError] = useState('');
 
   // PDF Generator Engine
-  const generateInvoicePDF = (inv: Invoice, returnUrl = false): string | null | void => {
+  const generateInvoicePDF = (inv: Invoice, returnUrl = false, langOverride?: Language): string | null | void => {
     try {
       const custMeta = customers.find(c => c.id === inv.customerId);
       const doc = buildInvoicePdfDoc({
@@ -385,9 +452,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
         customer: custMeta,
         qrCodeBase64,
         showLogo: showLogoOnInvoice,
-        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE' : 'INVOICE',
-        footerLeft: 'Page 1 | Invoice generated via modern system console.',
-        footerRight: 'Thank you for your business! We appreciate your trust.',
+        language: langOverride || user.language,
       });
 
       return saveOrPreviewPdf(doc, `Invoice_${inv.invoiceNumber || inv.id}.pdf`, returnUrl);
@@ -406,19 +471,130 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
         customer: custMeta,
         qrCodeBase64: activeInvoice?.id === inv.id ? qrCodeBase64 : null,
         showLogo: showLogoOnInvoice,
-        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE' : 'INVOICE',
-        footerLeft: 'Page 1 | Invoice generated via modern system console.',
-        footerRight: 'Thank you for your business! We appreciate your trust.',
+        language: user.language,
       });
       const payload = createPdfPreviewPayload(doc, `Invoice_${inv.invoiceNumber || inv.id}.pdf`);
       setFullScreenPdfState(prev => {
         if (prev?.payload.blobUrl) {
           try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
         }
-        return { invoice: inv, payload };
+        return { invoice: inv, pdfLanguage: user.language, payload };
       });
     } catch (err) {
       console.error('Failed to open full screen PDF preview:', err);
+    }
+  };
+
+  const buildInvoicesStatementDoc = (langOverride?: Language, customFilterLabel?: string) => {
+    const targetInvoices = (filteredInvoices.length > 0 || searchInvoiceNum || statusFilter !== 'all' ? filteredInvoices : invoices)
+      .filter((i) => !isLegacySeedInvoice(i) && i.status !== 'normal');
+    const allPayments = getCustomerPayments(user.id);
+    const custIds = new Set(targetInvoices.map((i) => i.customerId).filter(Boolean));
+    const relevantPayments = (searchInvoiceNum || statusFilter !== 'all')
+      ? allPayments.filter((p) => custIds.has(p.customerId))
+      : allPayments;
+
+    const scopeParts: string[] = [];
+    if (statusFilter !== 'all') scopeParts.push(`Status: ${statusFilter.toUpperCase()}`);
+    if (searchInvoiceNum.trim()) scopeParts.push(`Search: "${searchInvoiceNum.trim()}"`);
+    const resolvedFilter = customFilterLabel || (scopeParts.length > 0 ? scopeParts.join(' • ') : 'All Invoices & Receivables');
+
+    const doc = buildSalesPaymentsStatementPdfDoc({
+      sales: [],
+      invoices: targetInvoices,
+      customerPayments: relevantPayments,
+      customers,
+      tenant: user,
+      filterLabel: resolvedFilter,
+      showLogo: showLogoOnInvoice,
+      language: langOverride || user.language,
+    });
+
+    return { doc, targetInvoices, filterLabel: resolvedFilter };
+  };
+
+  const openInvoicePaymentsStatementPdf = () => {
+    try {
+      const { doc, targetInvoices, filterLabel } = buildInvoicesStatementDoc(user.language);
+
+      const dateTag = new Date().toISOString().split('T')[0];
+      const payload = createPdfPreviewPayload(doc, `Sales_Invoices_Payments_Statement_${dateTag}.pdf`);
+
+      const totalBilled = targetInvoices.reduce((s, i) => s + (Number(i.total) || 0), 0);
+      const totalCollected = targetInvoices.reduce(
+        (s, i) => s + (i.status === 'paid' ? (Number(i.total) || 0) : Math.min(Number(i.total) || 0, Number(i.amountPaid) || 0)),
+        0
+      );
+      const totalDue = targetInvoices.reduce(
+        (s, i) => s + (i.status === 'paid' ? 0 : Math.max(0, Number(i.balanceDue ?? ((Number(i.total) || 0) - (Number(i.amountPaid) || 0))))),
+        0
+      );
+
+      setFullScreenPdfState((prev) => {
+        if (prev?.payload.blobUrl) {
+          try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+        }
+        return {
+          pdfLanguage: user.language,
+          filterLabel,
+          statementSummary: {
+            title: `${getPdfLabels(user.language).salesStatementTitle} PDF`,
+            subtitle: `${targetInvoices.length} Invoice(s) • ${filterLabel}`,
+            totalBilled,
+            totalCollected,
+            totalDue,
+          },
+          payload,
+        };
+      });
+    } catch (err) {
+      console.error('Failed to open Invoice Payments Statement PDF:', err);
+    }
+  };
+
+  const switchFullScreenPdfLanguage = (nextLang: Language) => {
+    if (!fullScreenPdfState) return;
+    try {
+      if (fullScreenPdfState.invoice) {
+        const inv = fullScreenPdfState.invoice;
+        const custMeta = customers.find(c => c.id === inv.customerId);
+        const doc = buildInvoicePdfDoc({
+          invoice: inv,
+          tenant: user,
+          customer: custMeta,
+          qrCodeBase64: activeInvoice?.id === inv.id ? qrCodeBase64 : null,
+          showLogo: showLogoOnInvoice,
+          language: nextLang,
+        });
+        const nextPayload = createPdfPreviewPayload(doc, fullScreenPdfState.payload.filename);
+        setFullScreenPdfState(prev => {
+          if (!prev) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return { ...prev, pdfLanguage: nextLang, payload: nextPayload };
+        });
+      } else if (fullScreenPdfState.statementSummary) {
+        const { doc } = buildInvoicesStatementDoc(nextLang, fullScreenPdfState.filterLabel);
+        const nextPayload = createPdfPreviewPayload(doc, fullScreenPdfState.payload.filename);
+        setFullScreenPdfState(prev => {
+          if (!prev || !prev.statementSummary) return null;
+          if (prev.payload.blobUrl) {
+            try { URL.revokeObjectURL(prev.payload.blobUrl); } catch {}
+          }
+          return {
+            ...prev,
+            pdfLanguage: nextLang,
+            statementSummary: {
+              ...prev.statementSummary,
+              title: `${getPdfLabels(nextLang).salesStatementTitle} PDF`,
+            },
+            payload: nextPayload,
+          };
+        });
+      }
+    } catch (err) {
+      console.error('Failed to switch PDF language:', err);
     }
   };
 
@@ -459,9 +635,7 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
         customer: custMeta,
         qrCodeBase64: activeInvoice?.id === inv.id ? qrCodeBase64 : null,
         showLogo: showLogoOnInvoice,
-        title: Number(inv.taxAmount || 0) > 0 ? 'TAX INVOICE' : 'INVOICE',
-        footerLeft: 'Page 1 | Invoice generated via modern system console.',
-        footerRight: 'Thank you for your business! We appreciate your trust.',
+        language: user.language,
       });
       const filename = `Invoice_${inv.invoiceNumber || inv.id}.pdf`;
       const payload = createPdfPreviewPayload(doc, filename);
@@ -1141,13 +1315,25 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">Author multi-line invoice billing sheets, compute VAT ratios, and print professional copies.</p>
         </div>
-        <button
-          onClick={openCreateInvoiceModal}
-          className="flex items-center justify-center gap-1.5 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white font-semibold text-xs px-4 py-2.5 rounded-xl transition cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          {t.createInvoice}
-        </button>
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={openInvoicePaymentsStatementPdf}
+            className="flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-indigo-500/40 text-indigo-300 hover:text-white font-bold text-xs px-3.5 py-2.5 rounded-xl transition cursor-pointer shadow"
+            title={user.language === 'ur' ? 'انوائسز اور وصولیوں کی تفصیلی پیمنٹ اسٹیٹمنٹ PDF' : 'View or Share Invoices & Payments Statement PDF'}
+          >
+            <FileText className="w-4 h-4 text-indigo-400" />
+            <span>{user.language === 'ur' ? 'پیمنٹس اسٹیٹمنٹ PDF' : 'Payments Statement PDF'}</span>
+          </button>
+
+          <button
+            onClick={openCreateInvoiceModal}
+            className="flex items-center justify-center gap-1.5 bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-700 hover:to-blue-700 text-white font-semibold text-xs px-4 py-2.5 rounded-xl transition cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {t.createInvoice}
+          </button>
+        </div>
       </div>
 
       {/* Local filters bar */}
@@ -1258,7 +1444,28 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                     </div>
                   )}
                 </div>
-                <div className="flex gap-1.5 shrink-0 ml-2">
+                <div className="flex gap-1.5 flex-wrap justify-end shrink-0 ml-2">
+                  {(() => {
+                    const cardPaid = inv.amountPaid !== undefined ? Number(inv.amountPaid) || 0 : (inv.status === 'paid' ? inv.total : 0);
+                    const cardDue = inv.balanceDue !== undefined ? Number(inv.balanceDue) || 0 : (inv.status === 'paid' ? 0 : Math.max(0, inv.total - cardPaid));
+                    if (inv.status !== 'normal' && inv.status !== 'paid' && cardDue > 0.005) {
+                      return (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openPartialPayModal(inv);
+                          }}
+                          title="Receive Partial / Additional Payment"
+                          className="bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 px-2.5 py-1.5 rounded-xl cursor-pointer transition flex items-center gap-1 text-[10px] font-bold"
+                        >
+                          <Wallet className="w-3.5 h-3.5" />
+                          <span>+ Partial Pay</span>
+                        </button>
+                      );
+                    }
+                    return null;
+                  })()}
                   <button
                     type="button"
                     onClick={(e) => {
@@ -1447,19 +1654,28 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 </div>
                 <div className="flex gap-1.5 flex-wrap">
                   {activeInvoice.status !== 'paid' && activeInvoice.status !== 'normal' && (
-                    <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-850">
+                    <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-850 flex-wrap">
                       <span className="text-[9px] font-bold text-slate-500 pl-1 uppercase shrink-0">Pay:</span>
+                      <button
+                        type="button"
+                        onClick={() => openPartialPayModal(activeInvoice)}
+                        className="bg-amber-600 hover:bg-amber-500 text-white font-bold py-1 px-2.5 rounded cursor-pointer text-[10px] flex items-center gap-1"
+                        title="Record Partial / Installment Payment"
+                      >
+                        <Wallet className="w-3 h-3" />
+                        <span>+ Partial</span>
+                      </button>
                       <button
                         onClick={() => handleUpdateStatusWithMethod(activeInvoice.id, 'paid', 'bank')}
                         className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-1 px-2 rounded cursor-pointer text-[10px]"
-                        title="Mark Paid via Bank"
+                        title="Mark 100% Paid via Bank"
                       >
                         🏛️ Bank
                       </button>
                       <button
                         onClick={() => handleUpdateStatusWithMethod(activeInvoice.id, 'paid', 'cash')}
                         className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-1 px-2 rounded cursor-pointer text-[10px]"
-                        title="Mark Paid via Cash"
+                        title="Mark 100% Paid via Cash"
                       >
                         💵 Cash
                       </button>
@@ -2033,6 +2249,26 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                                   <span className="font-bold font-mono text-rose-700 shrink-0">{formatMoney(activeInvoice.balanceDue !== undefined ? activeInvoice.balanceDue : (activeInvoice.status === 'paid' ? 0 : activeInvoice.total))}</span>
                                 </div>
                               </>
+                            )}
+                            {activeInvoice.status !== 'normal' &&
+                              activeInvoice.status !== 'paid' &&
+                              (activeInvoice.balanceDue !== undefined ? activeInvoice.balanceDue : activeInvoice.total) > 0.005 &&
+                              activeInvoice.paymentHistory &&
+                              activeInvoice.paymentHistory.length > 0 && (
+                              <div className="pt-2 border-t border-slate-200/80 space-y-1 text-[9px] text-slate-600">
+                                <span className="font-extrabold uppercase tracking-wider text-slate-500 block">Payment Installments ({activeInvoice.paymentHistory.length})</span>
+                                <div className="space-y-1 max-h-28 overflow-y-auto">
+                                  {activeInvoice.paymentHistory.map((inst) => (
+                                    <div key={inst.id} className="flex justify-between items-center gap-2 bg-white/80 px-2 py-1 rounded border border-slate-200/60">
+                                      <span className="truncate font-medium">
+                                        {inst.date} • <span className="uppercase font-bold text-indigo-700">{inst.method}</span>
+                                        {inst.note ? ` — ${inst.note}` : ''}
+                                      </span>
+                                      <span className="font-mono font-bold text-emerald-700 shrink-0">+{formatMoney(inst.amount)}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
                             )}
                           </div>
                         </div>
@@ -2945,7 +3181,37 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
       />
 
       {fullScreenPdfState && (() => {
-        const previewInv = fullScreenPdfState.invoice;
+        if (fullScreenPdfState.statementSummary && !fullScreenPdfState.invoice) {
+          const stmt = fullScreenPdfState.statementSummary;
+          return (
+            <FullScreenPdfPreview
+              pdfPayload={fullScreenPdfState.payload}
+              title={stmt.title}
+              subtitle={stmt.subtitle}
+              language={user.language}
+              pdfLanguage={fullScreenPdfState.pdfLanguage}
+              onChangePdfLanguage={switchFullScreenPdfLanguage}
+              onBack={closeFullScreenPdfPreview}
+              onDownload={() => {
+                const { doc } = buildInvoicesStatementDoc(fullScreenPdfState.pdfLanguage, fullScreenPdfState.filterLabel);
+                saveOrPreviewPdf(doc, fullScreenPdfState.payload.filename);
+              }}
+              shareContext={{
+                documentType: 'sales',
+                invoiceNumber: stmt.title,
+                customerName: user.companyName,
+                companyName: user.companyName,
+                currency: user.currency,
+                totalFormatted: formatMoney(stmt.totalBilled),
+                paidFormatted: formatMoney(stmt.totalCollected),
+                balanceFormatted: formatMoney(stmt.totalDue),
+                isNormalInvoice: stmt.totalDue <= 0,
+              }}
+            />
+          );
+        }
+
+        const previewInv = fullScreenPdfState.invoice!;
         const matchingCust = customers.find(c => c.id === previewInv.customerId);
         const balDue = previewInv.status === 'normal'
           ? 0
@@ -2963,8 +3229,10 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
             title={`Invoice #${previewInv.invoiceNumber}`}
             subtitle={previewInv.customerName || matchingCust?.name}
             language={user.language}
+            pdfLanguage={fullScreenPdfState.pdfLanguage}
+            onChangePdfLanguage={switchFullScreenPdfLanguage}
             onBack={closeFullScreenPdfPreview}
-            onDownload={() => generateInvoicePDF(previewInv)}
+            onDownload={() => generateInvoicePDF(previewInv, false, fullScreenPdfState.pdfLanguage)}
             onPrint={activeInvoice?.id === previewInv.id ? triggerBrowserPrint : undefined}
             shareContext={{
               invoiceId: previewInv.id,
@@ -3175,6 +3443,163 @@ export default function InvoicesModule({ user, onRefreshStats }: InvoicesModuleP
                 </div>
               </div>
             </motion.div>
+          </div>
+        );
+      })()}
+      {/* Incremental / Additional Partial Payment Modal */}
+      {partialPayState && (() => {
+        const inv = partialPayState.invoice;
+        const total = Math.max(0, Number(inv.total) || 0);
+        const prevPaid = inv.status === 'paid' ? total : Math.min(total, Math.max(0, Number(inv.amountPaid) || 0));
+        const remaining = Math.max(0, Math.round((total - prevPaid) * 100) / 100);
+        const entering = Math.max(0, parseFloat(partialPayState.amountInput) || 0);
+        const projectedPaid = Math.min(total, Math.round((prevPaid + entering) * 100) / 100);
+        const projectedDue = Math.max(0, Math.round((total - projectedPaid) * 100) / 100);
+
+        return (
+          <div className="fixed inset-0 z-[135] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm">
+            <div className="absolute inset-0" onClick={() => setPartialPayState(null)} />
+            <motion.form
+              onSubmit={handleConfirmPartialPay}
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              className="relative z-10 w-full max-w-md bg-slate-900 border border-emerald-500/35 rounded-2xl p-5 sm:p-6 shadow-2xl space-y-4 text-xs"
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                    <Wallet className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white">
+                      {user.language === 'ur' ? 'مزید جزوی رقم وصول کریں' : 'Receive Partial / Additional Payment'}
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      #{inv.invoiceNumber} • {inv.customerName}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPartialPayState(null)}
+                  className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 bg-slate-950/70 border border-slate-800 rounded-xl p-3 text-center">
+                <div>
+                  <span className="text-[9px] uppercase text-slate-500 font-bold block">Invoice Total</span>
+                  <span className="font-mono font-bold text-white text-xs">{formatMoney(total)}</span>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-slate-500 font-bold block">Already Paid</span>
+                  <span className="font-mono font-bold text-emerald-400 text-xs">{formatMoney(prevPaid)}</span>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-slate-500 font-bold block">Remaining Due</span>
+                  <span className="font-mono font-black text-amber-400 text-xs">{formatMoney(remaining)}</span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="font-bold text-slate-300">
+                    {user.language === 'ur' ? `اب وصول ہونے والی رقم (${symbol}) *` : `Amount Received Now (${symbol}) *`}
+                  </label>
+                  <div className="flex gap-1">
+                    {[
+                      { label: '25%', val: Math.round(remaining * 0.25 * 100) / 100 },
+                      { label: '50%', val: Math.round(remaining * 0.5 * 100) / 100 },
+                      { label: 'Full Due', val: remaining },
+                    ].map(preset => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => setPartialPayState(prev => prev ? { ...prev, amountInput: String(preset.val), error: undefined } : null)}
+                        className="px-2 py-0.5 bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white rounded text-[9px] font-bold transition cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={remaining}
+                  required
+                  placeholder={`Max ${remaining.toFixed(2)}`}
+                  value={partialPayState.amountInput}
+                  onChange={(e) => setPartialPayState(prev => prev ? { ...prev, amountInput: e.target.value, error: undefined } : null)}
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-white outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-400 text-[11px]">Payment Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={partialPayState.date}
+                    onChange={(e) => setPartialPayState(prev => prev ? { ...prev, date: e.target.value } : null)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-bold text-slate-400 text-[11px]">Method</label>
+                  <select
+                    value={partialPayState.method}
+                    onChange={(e) => setPartialPayState(prev => prev ? { ...prev, method: e.target.value as any } : null)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                  >
+                    <option value="cash">💵 Cash</option>
+                    <option value="bank">🏛️ Bank Transfer</option>
+                    <option value="card">💳 Card</option>
+                    <option value="other">🔄 Other</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-400 text-[11px]">Reference / Note (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. 2nd installment via bank transfer"
+                  value={partialPayState.note}
+                  onChange={(e) => setPartialPayState(prev => prev ? { ...prev, note: e.target.value } : null)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                />
+              </div>
+
+              <div className="flex justify-between items-center bg-slate-950/60 border border-slate-800 rounded-xl px-3.5 py-2.5 text-[11px]">
+                <span className="text-emerald-400 font-bold">New Paid: <strong className="font-mono">{formatMoney(projectedPaid)}</strong></span>
+                <span className="text-amber-400 font-bold">New Due: <strong className="font-mono">{formatMoney(projectedDue)}</strong></span>
+              </div>
+
+              {partialPayState.error && (
+                <p className="text-[11px] text-rose-400 font-semibold">{partialPayState.error}</p>
+              )}
+
+              <div className="flex gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPartialPayState(null)}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold transition cursor-pointer"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold transition cursor-pointer shadow-lg shadow-emerald-950/40"
+                >
+                  {user.language === 'ur' ? 'رقم محفوظ کریں' : 'Record Payment'}
+                </button>
+              </div>
+            </motion.form>
           </div>
         );
       })()}

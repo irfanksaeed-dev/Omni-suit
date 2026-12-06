@@ -24,7 +24,8 @@ import {
   isTenantAccessExpired,
   isCustomerAccessExpired,
   getCustomersGlobal,
-  updateTenantSettings
+  updateTenantSettings,
+  isSuperAdminEmail
 } from './db';
 import { UserTenant, Customer, DashboardStats, Language } from './types';
 import { translations } from './translations';
@@ -47,6 +48,8 @@ import ProfitLossAdvisor, {
   setProfitLossAdvisorDisabled,
 } from './components/ProfitLossAdvisor';
 import ProfitLossMascotToast from './components/ProfitLossMascotToast';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { warmLogoCache } from './utils/pdfExport';
 import { 
   LayoutDashboard, 
@@ -90,6 +93,7 @@ import { PdfPreviewPayload, PdfReadyEventDetail, triggerBlobAnchorDownload, uplo
 import { useDraggablePosition } from './utils/useDraggablePosition';
 import { getTenantAccessTimeSummary } from './utils/accessTime';
 import { lockBackgroundScroll } from './utils/scrollLock';
+import { usePullToRefresh } from './utils/usePullToRefresh';
 
 function getApiUrl(path: string): string {
   let origin = '';
@@ -153,6 +157,9 @@ type AppTextPack = {
   refreshAppTitle: string;
   refreshingText: string;
   refreshEntireApp: string;
+  pullToRefresh: string;
+  releaseToRefresh: string;
+  refreshedText: string;
   moreLabel: string;
   welcomeAccessPrefix: (company: string) => string;
   workspaceLabel: string;
@@ -203,6 +210,9 @@ const APP_UI_TEXT: Record<Language, AppTextPack> = {
     refreshAppTitle: 'Refresh entire app',
     refreshingText: 'Refreshing...',
     refreshEntireApp: 'Refresh Entire App',
+    pullToRefresh: 'Pull down to refresh',
+    releaseToRefresh: 'Release to refresh',
+    refreshedText: 'Dashboard updated',
     moreLabel: 'More',
     welcomeAccessPrefix: (company) => `Welcome, ${company}! Your Designated Access Time:`,
     workspaceLabel: 'Workspace:',
@@ -251,6 +261,9 @@ const APP_UI_TEXT: Record<Language, AppTextPack> = {
     refreshAppTitle: 'پوری ایپ ریفریش کریں',
     refreshingText: 'ریفریش ہو رہا ہے...',
     refreshEntireApp: 'پوری ایپ ریفریش کریں',
+    pullToRefresh: 'ریفریش کرنے کے لیے نیچے کھینچیں',
+    releaseToRefresh: 'ریفریش کرنے کے لیے چھوڑ دیں',
+    refreshedText: 'ڈیٹا تازہ ہو گیا',
     moreLabel: 'مزید',
     welcomeAccessPrefix: (company) => `خوش آمدید، ${company}! آپ کا مقررہ وقت:`,
     workspaceLabel: 'ورک اسپیس:',
@@ -299,6 +312,9 @@ const APP_UI_TEXT: Record<Language, AppTextPack> = {
     refreshAppTitle: 'تحديث التطبيق بالكامل',
     refreshingText: 'جاري التحديث...',
     refreshEntireApp: 'تحديث التطبيق بالكامل',
+    pullToRefresh: 'اسحب للأسفل للتحديث',
+    releaseToRefresh: 'اتركه للتحديث',
+    refreshedText: 'تم تحديث البيانات',
     moreLabel: 'المزيد',
     welcomeAccessPrefix: (company) => `مرحباً، ${company}! وقت الوصول المخصص لك:`,
     workspaceLabel: 'مساحة العمل:',
@@ -347,6 +363,9 @@ const APP_UI_TEXT: Record<Language, AppTextPack> = {
     refreshAppTitle: 'সম্পূর্ণ অ্যাপ রিফ্রেশ করুন',
     refreshingText: 'রিফ্রেশ হচ্ছে...',
     refreshEntireApp: 'অ্যাপ রিফ্রেশ করুন',
+    pullToRefresh: 'রিফ্রেশ করতে নিচে টানুন',
+    releaseToRefresh: 'রিফ্রেশ করতে ছেড়ে দিন',
+    refreshedText: 'ডেটা আপডেট হয়েছে',
     moreLabel: 'আরও',
     welcomeAccessPrefix: (company) => `স্বাগতম, ${company}! আপনার নির্ধারিত অ্যাক্সেস সময়:`,
     workspaceLabel: 'ওয়ার্কস্পেস:',
@@ -395,6 +414,9 @@ const APP_UI_TEXT: Record<Language, AppTextPack> = {
     refreshAppTitle: 'पूरा ऐप रिफ्रेश करें',
     refreshingText: 'रिफ्रेश हो रहा है...',
     refreshEntireApp: 'पूरा ऐप रिफ्रेश करें',
+    pullToRefresh: 'रिफ्रेश करने के लिए नीचे खींचें',
+    releaseToRefresh: 'रिफ्रेश करने के लिए छोड़ें',
+    refreshedText: 'डेटा अपडेट हो गया',
     moreLabel: 'अधिक',
     welcomeAccessPrefix: (company) => `स्वागत है, ${company}! आपका निर्धारित एक्सेस समय:`,
     workspaceLabel: 'वर्कस्पेस:',
@@ -424,6 +446,8 @@ export default function App() {
   
   // App-wide data pulling/refresh status
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const isRefreshingRef = useRef(false);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
   
   // Mobile drawer state
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -606,8 +630,33 @@ export default function App() {
       params.has('visitPass') ||
       params.has('guestPass');
 
-    if (isVisitMode || isRegisterInvite) {
-      // Strictly require email registration or login: reset active user session so authentication screen is displayed
+    if (isVisitMode) {
+      // Direct 24-Hour Visitor Trial Pass — no approval wait required
+      const currentActive = getActiveUser();
+      if (!currentActive || !currentActive.isGuestPass || isGuestPassExpired(currentActive)) {
+        setActiveUser(null);
+      }
+      const passCodeParam =
+        params.get('visitor_pass') ||
+        params.get('pass') ||
+        params.get('visitPass') ||
+        params.get('guestPass') ||
+        undefined;
+      const guestTenant = provisionGuestPassTenant(passCodeParam || undefined);
+      logAccess('merchant', guestTenant.id, guestTenant.companyName, guestTenant.email, 'Opened 24-hour trial link directly (no approval required)');
+      setActiveUser(guestTenant);
+      setUser(guestTenant);
+      setLang(normalizeLang(guestTenant.language));
+      setStats(getDashboardStats(guestTenant.id));
+      setActiveModule('dashboard');
+      setLoginAccessBanner(true);
+      pushServerSync().catch(() => {});
+      try {
+        window.history.replaceState({}, document.title, '/');
+      } catch {}
+      actionDone = true;
+    } else if (isRegisterInvite) {
+      // Registration / invite links open the authentication screen (standard open registration still requires Super Admin approval)
       setActiveUser(null);
       setUser(null);
       actionDone = true;
@@ -617,7 +666,7 @@ export default function App() {
     const rawSearchCode = (paramTenantId || paramCode || pathCode || queryKeyCode || '').trim();
     if (!actionDone && rawSearchCode) {
       const matched = resolveTenantByCode(rawSearchCode, getTenants());
-      if (matched && matched.isActive !== false && matched.isApproved !== false) {
+      if (matched && !isSuperAdminEmail(matched.email) && matched.isActive !== false && matched.isApproved !== false) {
         logAccess('merchant', matched.id, matched.companyName, matched.email, 'Accessed ERP workspace via magic direct link/shortcode');
         setActiveUser(matched);
         setUser(matched);
@@ -635,16 +684,13 @@ export default function App() {
 
     if (!actionDone && paramAutologin) {
       const matched = getTenants().find(t => (t.email || '').toLowerCase() === paramAutologin.toLowerCase() && t.isActive !== false);
-      if (matched) {
+      if (matched && !isSuperAdminEmail(matched.email)) {
         logAccess('merchant', matched.id, matched.companyName, matched.email, 'Accessed ERP workspace via login email signature link');
         setActiveUser(matched);
         setUser(matched);
         setLang(normalizeLang(matched.language));
         setStats(getDashboardStats(matched.id));
         setLoginAccessBanner(true);
-        if ((matched.email || '').toLowerCase() === 'irfanksaeed@gmail.com') {
-          setActiveModule('admin');
-        }
         try {
           window.history.replaceState({}, document.title, window.location.pathname || '/');
         } catch {}
@@ -1395,32 +1441,81 @@ export default function App() {
     setLoginAccessBanner(false);
   };
 
-  const handleAppRefresh = async () => {
+  const handleAppRefresh = useCallback(async () => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
     setIsRefreshing(true);
     try {
-      // 1. Refresh global and tenant isolations from cloud database
-      await pullServerSync();
+      // 1. Force-refresh global and tenant isolations from cloud database
+      await pullServerSync(true);
       initializeDatabase();
 
-      // 2. Query fresh database stats
+      // 2. Query fresh database stats, user profile, and chats
       if (user) {
         const tenantsList = getTenants();
         const freshUser = tenantsList.find(t => t.id === user.id);
         if (freshUser) {
           setUser(freshUser);
+          setActiveUser(freshUser);
           setLang(normalizeLang(freshUser.language));
         }
         setStats(getDashboardStats(user.id));
+
+        const allChats = getSupportChats();
+        setChatMessages(allChats);
+        const myLower = (freshUser?.email || user.email || '').trim().toLowerCase();
+        setUnreadChatCount(
+          allChats.filter(msg => (msg.receiverEmail || '').trim().toLowerCase() === myLower && !msg.isRead).length
+        );
+        updateActiveSession(user.id, user.email, user.companyName, activeModule, undefined, undefined, undefined, true);
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('db-update'));
       }
     } catch (err) {
       console.error("App pull/refresh error:", err);
     } finally {
       // Small tactile delay to let the animation spin nicely
       setTimeout(() => {
+        isRefreshingRef.current = false;
         setIsRefreshing(false);
-      }, 750);
+      }, 650);
     }
-  };
+  }, [user, activeModule]);
+
+  const pullRefreshEnabled = Boolean(
+    !loadingSync &&
+    user &&
+    stats &&
+    !showGuestUpgradeModal &&
+    !isChatOpen &&
+    !showPlAdvisor &&
+    !isSidebarOpen &&
+    !toastFullScreenPdf &&
+    !(user.isApproved === false && (user.email || '').toLowerCase() !== 'irfanksaeed@gmail.com')
+  );
+
+  const {
+    pullDistance,
+    isPulling,
+    isReadyToRefresh,
+    justCompleted: pullRefreshJustCompleted,
+  } = usePullToRefresh({
+    enabled: pullRefreshEnabled,
+    isRefreshing,
+    onRefresh: handleAppRefresh,
+    scrollContainerRef: mainScrollRef,
+    threshold: 56,
+    maxPull: 92,
+  });
+
+  // Never allow non-Super-Admin users to stay on the admin module
+  useEffect(() => {
+    if (activeModule === 'admin' && (!user || !isSuperAdminEmail(user.email))) {
+      setActiveModule('dashboard');
+    }
+  }, [activeModule, user?.email]);
 
   // Loading overlay while completing negotiation with central store
   if (loadingSync) {
@@ -1578,6 +1673,7 @@ export default function App() {
           }} 
         />
         {renderPdfReadyToast()}
+        <OfflineIndicator language={lang} />
       </>
     );
   }
@@ -2014,14 +2110,13 @@ export default function App() {
   const activeUser: UserTenant = { ...user, language: safeLang };
   const accessSummary = getTenantAccessTimeSummary(activeUser, nowMs, safeLang);
 
-  // Master menu items specification - only Super Admin / Admin role has access to global platform admin panel
-  const userEmailLower = (user.email || '').toLowerCase();
-  const isSuperAdmin = userEmailLower === 'irfanksaeed@gmail.com' || userEmailLower === 'admin@business.com' || user.role === 'admin';
+  // Master menu items specification - strictly ONLY Super Admin has access to Admin Control Panel
+  const isSuperAdmin = isSuperAdminEmail(user.email);
   const isAdmin = isSuperAdmin;
 
   // Calculate total pending registrations awaiting Super Admin decision
   const pendingApprovalsCount = isAdmin
-    ? getTenants().filter(t => t.isApproved === false && t.email.toLowerCase() !== 'irfanksaeed@gmail.com').length +
+    ? getTenants().filter(t => t.isApproved === false && !isSuperAdminEmail(t.email)).length +
       getCustomersGlobal().filter(c => c.isApproved === false).length
     : 0;
 
@@ -2045,6 +2140,58 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans select-none antialiased">
+      {/* Pull-to-Refresh Floating Indicator */}
+      {((isPulling && pullDistance > 6) || isRefreshing || pullRefreshJustCompleted) && (
+        <div
+          dir={isRtl ? 'rtl' : 'ltr'}
+          style={{
+            transform: `translate(-50%, ${
+              isPulling && !isRefreshing ? Math.min(72, Math.max(8, pullDistance - 6)) : 14
+            }px)`,
+            transition: isPulling ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease',
+          }}
+          className="fixed top-2 left-1/2 z-[155] pointer-events-none print:hidden"
+        >
+          <div
+            className={`px-4 py-2 rounded-full border backdrop-blur-xl shadow-2xl flex items-center gap-2.5 text-xs font-extrabold ${
+              pullRefreshJustCompleted
+                ? 'bg-emerald-950/95 border-emerald-400/50 text-emerald-200'
+                : isReadyToRefresh || isRefreshing
+                ? 'bg-indigo-950/95 border-indigo-400/50 text-indigo-100'
+                : 'bg-slate-900/95 border-white/15 text-slate-200'
+            }`}
+          >
+            {pullRefreshJustCompleted ? (
+              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <RefreshCw
+                style={
+                  !isRefreshing
+                    ? { transform: `rotate(${Math.min(360, pullDistance * 4.5)}deg)` }
+                    : undefined
+                }
+                className={`w-4 h-4 shrink-0 ${
+                  isRefreshing
+                    ? 'animate-spin text-indigo-300'
+                    : isReadyToRefresh
+                    ? 'text-indigo-300'
+                    : 'text-slate-300'
+                }`}
+              />
+            )}
+            <span className="whitespace-nowrap">
+              {pullRefreshJustCompleted
+                ? uiText.refreshedText
+                : isRefreshing
+                ? uiText.refreshingText
+                : isReadyToRefresh
+                ? uiText.releaseToRefresh
+                : uiText.pullToRefresh}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Full-width administrative master impersonation banner */}
       {impersonatingFrom && (
         <div className="bg-gradient-to-r from-amber-600 to-amber-700 text-slate-950 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-[11px] font-black shadow-xl select-text sticky top-0 z-30 animate-pulse border-b border-amber-500/20">
@@ -2254,6 +2401,8 @@ export default function App() {
             ))}
           </select>
 
+          <PWAInstallButton language={safeLang} compact />
+
           <button
             onClick={handleAppRefresh}
             disabled={isRefreshing}
@@ -2381,6 +2530,8 @@ export default function App() {
               </div>
             </div>
 
+            <PWAInstallButton language={safeLang} fullWidth />
+
             <button
               onClick={handleAppRefresh}
               disabled={isRefreshing}
@@ -2416,7 +2567,18 @@ export default function App() {
         )}
 
         {/* 3. Main Workspace content display area */}
-        <main className="flex-1 p-4 sm:p-6 md:p-8 max-w-7xl mx-auto w-full overflow-y-auto pb-24 lg:pb-8">
+        <main
+          ref={mainScrollRef}
+          style={
+            pullDistance > 0
+              ? {
+                  transform: `translateY(${Math.round(pullDistance * 0.45)}px)`,
+                  transition: isPulling ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+                }
+              : undefined
+          }
+          className="flex-1 p-4 sm:p-6 md:p-8 max-w-7xl mx-auto w-full overflow-y-auto pb-24 lg:pb-8"
+        >
           {loginAccessBanner && (
             <div className="mb-5 p-4 rounded-2xl bg-gradient-to-r from-indigo-950/90 via-slate-900 to-emerald-950/70 border border-indigo-500/40 shadow-xl flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
@@ -2455,7 +2617,7 @@ export default function App() {
               exit={{ opacity: 0, y: -10 }}
               transition={{ duration: 0.15 }}
             >
-              {user.bannedModules?.includes(activeModule) && user.email.toLowerCase() !== 'irfanksaeed@gmail.com' ? (
+              {user.bannedModules?.includes(activeModule) && !isSuperAdmin ? (
                 <div className="bg-slate-900 border border-amber-500/20 rounded-3xl p-10 flex flex-col items-center text-center space-y-6 max-w-2xl mx-auto shadow-2xl relative overflow-hidden">
                   <div className="absolute top-0 inset-x-0 h-[2px] bg-gradient-to-r from-amber-500 to-yellow-500" />
                   <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shadow-inner">
@@ -2493,6 +2655,7 @@ export default function App() {
                       user={activeUser}
                       stats={stats}
                       onNavigate={setActiveModule}
+                      onRefreshStats={handleRefreshStats}
                       language={lang}
                       onOpenProfitLossAdvisor={handleActivateAndOpenPlAdvisor}
                       isPlAdvisorDisabled={plAdvisorDisabled}
@@ -2669,7 +2832,7 @@ export default function App() {
       </nav>
 
       {/* 4. Live Floating Chat Widget (Draggable anywhere on screen; disabled inside Super Admin's own terminal interface) */}
-      {user.email !== 'irfanksaeed@gmail.com' && (
+      {!isSuperAdmin && (
         <>
           <AnimatePresence>
             {isChatOpen && (
@@ -2993,6 +3156,7 @@ export default function App() {
       {/* 6. Global PDF Ready / Download / Open Fallback Toast & Status Notifications */}
       {renderPdfReadyToast()}
       {renderStatusNotice()}
+      <OfflineIndicator language={safeLang} />
 
       {/* Embedded CSS rules for printable invoices */}
       <style>{`
